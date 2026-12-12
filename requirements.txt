@@ -3,3 +3,4 @@
 pypdf>=4.0
 # Tests only.
 pytest>=8.0
+python-docx>=1.1  # tests open the generated .docx with a real reader

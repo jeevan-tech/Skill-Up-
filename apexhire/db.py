@@ -33,10 +33,13 @@ CREATE TABLE IF NOT EXISTS resume_audits (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     company TEXT NOT NULL,
     role TEXT NOT NULL,
+    resume_text TEXT NOT NULL DEFAULT '',
+    jd_text TEXT NOT NULL DEFAULT '',
     match_score INTEGER NOT NULL,
     verdict TEXT NOT NULL,
     mistakes_json TEXT NOT NULL,
     missing_keywords_json TEXT NOT NULL,
+    matched_keywords_json TEXT NOT NULL DEFAULT '[]',
     improvements_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );

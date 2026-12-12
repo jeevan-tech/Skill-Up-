@@ -149,6 +149,19 @@ def _bullets(resume_text: str) -> list[str]:
     return bullets
 
 
+# Public helpers used by the tailored-resume writer.
+experience_bullets = _bullets
+_LEXICON_BY_LABEL = dict(_LEXICON_RE)
+
+
+def term_present(label: str, text: str) -> bool:
+    return bool(_LEXICON_BY_LABEL[label].search(text))
+
+
+def is_quantified(bullet: str) -> bool:
+    return _is_quantified(bullet)
+
+
 def _is_quantified(bullet: str) -> bool:
     return bool(re.search(r"\d", bullet)) and bool(IMPACT_UNITS.search(bullet))
 

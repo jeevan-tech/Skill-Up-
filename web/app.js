@@ -464,6 +464,82 @@
       <h3 style="margin-top:1rem">Next actions</h3><ul class="small">${improvements}</ul>`;
   }
 
+  function tailorPromptHTML(r) {
+    return `
+      <div class="card" id="tailor-ask" style="margin-top:1rem">
+        <h3>Create a tailored resume for ${esc(r.company)} · ${esc(r.role)}?</h3>
+        <p class="small muted">I can draft a version of your resume that leads with this job's keywords. It uses only what is already in your resume. Anything I cannot know, such as a result or a missing number, stays in [brackets] for you to fill in. You can download it as Word (.docx) or Markdown. Nothing is created unless you say yes.</p>
+        <div class="row" style="gap:.6rem">
+          <button class="btn" type="button" id="tailor-yes">Yes, create it</button>
+          <button class="btn ghost" type="button" id="tailor-no">No, not now</button>
+        </div>
+      </div>`;
+  }
+
+  function tailorResultHTML(d) {
+    return `
+      <div class="card" id="tailor-result" style="margin-top:1rem">
+        <h3>Your tailored resume</h3>
+        <ul class="small">${d.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+        ${d.placeholder_count ? `<p class="small muted">${esc(d.placeholder_count)} bracketed item(s) need your details before you send it.</p>` : ""}
+        <div class="row" style="gap:.6rem;margin:.6rem 0">
+          <button class="btn" type="button" id="tailor-dl-docx">Download .docx</button>
+          <button class="btn ghost" type="button" id="tailor-dl-md">Download .md</button>
+        </div>
+        <pre class="small" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(d.markdown)}</pre>
+      </div>`;
+  }
+
+  function downloadFile(name, blob) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function base64ToBlob(b64, type) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type });
+  }
+
+  function bindTailorDownloads(d) {
+    $("#tailor-dl-docx").addEventListener("click", () => downloadFile(
+      `${d.filename_stem}.docx`,
+      base64ToBlob(d.docx_base64, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")));
+    $("#tailor-dl-md").addEventListener("click", () => downloadFile(
+      `${d.filename_stem}.md`, new Blob([d.markdown], { type: "text/markdown" })));
+  }
+
+  function bindTailor(r) {
+    const ask = $("#tailor-ask");
+    if (!ask) return;
+    $("#tailor-no").addEventListener("click", () => {
+      ask.innerHTML = `<p class="small muted">No problem. Nothing was created.</p>`;
+    });
+    $("#tailor-yes").addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = "Creating…";
+      try {
+        // The server also checks confirmed: true, so the draft is made only after this click.
+        const draft = await api("POST", `/api/resume/audits/${encodeURIComponent(r.id)}/tailor`, { confirmed: true });
+        ask.outerHTML = tailorResultHTML(draft);
+        bindTailorDownloads(draft);
+        toast("Tailored resume ready. Check the notes before you send it.", "success");
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = "Yes, create it";
+        toast(error.message, "error");
+      }
+    });
+  }
+
   async function loadAuditHistory() {
     const target = $("#audit-history");
     if (!target) return;
@@ -524,7 +600,8 @@
           body.filename = file.name;
         }
         const result = await api("POST", "/api/resume/audit", body);
-        $("#audit-result").innerHTML = renderAudit(result);
+        $("#audit-result").innerHTML = renderAudit(result) + tailorPromptHTML(result);
+        bindTailor(result);
         setReadiness(session.profile && session.profile.readiness_index);
         toast(`Audit complete: ${result.verdict}. ${result.board.added} item(s) synced to the board.`, "success");
         loadAuditHistory().catch(() => {});

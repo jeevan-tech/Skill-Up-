@@ -3,7 +3,7 @@ import json
 import logging
 import re
 
-from . import ai_gateway, auth, growth, interview, profile, resume, sql_lab
+from . import ai_gateway, auth, growth, interview, profile, resume, sql_lab, tailor
 from .db import connect
 from .errors import ApiError
 
@@ -105,6 +105,9 @@ def _authed(conn, user_id, method, path, raw_body):
 
     if method == "POST" and path == "/api/resume/audit":
         return _resume_audit(conn, user_id, _json_body(raw_body))
+    match = re.match(r"^/api/resume/audits/([0-9a-f-]{36})/tailor$", path)
+    if method == "POST" and match:
+        return _tailor(conn, user_id, match.group(1), _json_body(raw_body))
     if method == "GET" and path == "/api/resume/audits":
         rows = conn.execute(
             """SELECT id, company, role, match_score, verdict, created_at FROM resume_audits
@@ -190,15 +193,36 @@ def _resume_audit(conn, user_id, body):
     result = resume.audit(resume_text, _text(body, "jd_text", max_len=30_000), company, role)
     result["company_tier"] = tier
     conn.execute(
-        """INSERT INTO resume_audits (id, user_id, company, role, match_score, verdict, mistakes_json,
-           missing_keywords_json, improvements_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (result["id"], user_id, company, role, result["match_score"], result["verdict"],
-         json.dumps(result["mistakes"]), json.dumps(result["missing_keywords"]),
-         json.dumps(result["improvements"])),
+        """INSERT INTO resume_audits (id, user_id, company, role, resume_text, jd_text, match_score, verdict,
+           mistakes_json, missing_keywords_json, improvements_json, matched_keywords_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (result["id"], user_id, company, role, resume_text, _text(body, "jd_text", max_len=30_000),
+         result["match_score"], result["verdict"], json.dumps(result["mistakes"]),
+         json.dumps(result["missing_keywords"]), json.dumps(result["improvements"]),
+         json.dumps(result["matched_keywords"])),
     )
     sync = resume.sync_board(conn, user_id, result)
     result["board"] = {**sync, "items": _board(conn, user_id)["counts"]}
     return result
+
+
+def _tailor(conn, user_id, audit_id, body):
+    # Writing a resume only happens after the user says yes in the UI; the server checks that too.
+    if body.get("confirmed") is not True:
+        raise ApiError(403, "Ask the user for permission first, then send confirmed: true.")
+    row = conn.execute("SELECT * FROM resume_audits WHERE id = ? AND user_id = ?",
+                       (audit_id, user_id)).fetchone()
+    if row is None:
+        raise ApiError(404, "Audit not found.")
+    if not row["resume_text"]:
+        raise ApiError(409, "This audit was saved before tailored resumes existed. Run a new audit first.")
+    audit = {
+        "role": row["role"],
+        "company": row["company"],
+        "matched_keywords": json.loads(row["matched_keywords_json"]),
+        "missing_keywords": json.loads(row["missing_keywords_json"]),
+    }
+    return tailor.draft_payload(row["resume_text"], audit)
 
 
 def _board(conn, user_id):

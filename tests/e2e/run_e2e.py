@@ -154,6 +154,25 @@ def main() -> int:
         expect(page.locator("#audit-result", has_text="Kafka")).to_be_visible()
         page.screenshot(path=f"{OUT}/03_resume_audit.png", full_page=True)
 
+        # 4b. Tailored resume: asks permission first, creates only on Yes, downloads a real .docx
+        expect(page.locator("#tailor-ask")).to_be_visible()
+        check("permission card shown after audit", True)
+        check("no tailored draft before permission", page.locator("#tailor-result").count() == 0)
+        page.click("#tailor-yes")
+        expect(page.locator("#tailor-result")).to_be_visible(timeout=10000)
+        check("tailored draft created only after Yes", page.locator("#tailor-ask").count() == 0)
+        with page.expect_download() as download_info:
+            page.click("#tailor-dl-docx")
+        download = download_info.value
+        check(f"docx download offered ({download.suggested_filename})",
+              download.suggested_filename.endswith(".docx"))
+        saved = f"{OUT}/tailored.docx"
+        download.save_as(saved)
+        import zipfile
+        check("downloaded docx is a valid zip with a document part",
+              "word/document.xml" in zipfile.ZipFile(saved).namelist())
+        page.screenshot(path=f"{OUT}/03b_tailored_resume.png", full_page=True)
+
         # 5. Resume scorer: .docx upload
         page.fill("#ra-resume", "")
         page.set_input_files("#ra-file", make_docx())

@@ -29,7 +29,7 @@ Environment variables:
 ## Test it
 
 ```bash
-python3 -m pytest -q             # 61 backend tests: auth, profile, audit, interview, SQL sandbox, roadmap, passport, HTTP
+python3 -m pytest -q             # 72 backend tests: auth, profile, audit, interview, SQL sandbox, roadmap, passport, HTTP
 ```
 
 A browser test in `tests/e2e/run_e2e.py` drives headless Chrome through registration, profile save and persistence across sign-out, audit by paste and by .docx upload, answer scoring, SQL grading, board moves, roadmap ticks, and passport issue and verify. It needs a running server and Playwright for Python.
