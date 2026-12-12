@@ -476,18 +476,53 @@
       </div>`;
   }
 
+  function splitResumeDates(text) {
+    const matches = [...text.matchAll(/\s\|\s(?=(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s\d{4}|\d{4}\b))/g)];
+    if (!matches.length) return [text, ""];
+    const last = matches[matches.length - 1];
+    return [text.slice(0, last.index), text.slice(last.index + last[0].length)];
+  }
+
+  function previewHTML(blocks) {
+    let html = "";
+    let inList = false;
+    for (const b of blocks) {
+      if (b.type !== "bullet" && inList) { html += "</ul>"; inList = false; }
+      if (b.type === "name") html += `<h2 class="rp-name">${esc(b.text)}</h2>`;
+      else if (b.type === "line") html += `<p class="rp-line">${esc(b.text)}</p>`;
+      else if (b.type === "heading") html += `<h3 class="rp-heading">${esc(b.text)}</h3>`;
+      else if (b.type === "jobhead") {
+        const [left, right] = splitResumeDates(b.text);
+        html += `<p class="rp-job"><strong>${esc(left)}</strong>${right ? `<span class="rp-date">${esc(right)}</span>` : ""}</p>`;
+      }
+      else if (b.type === "role") html += `<p class="rp-role"><strong><em>${esc(b.text)}</em></strong></p>`;
+      else if (b.type === "desc") html += `<p class="rp-desc"><em>${esc(b.text)}</em></p>`;
+      else if (b.type === "bullet") {
+        if (!inList) { html += `<ul class="rp-bullets">`; inList = true; }
+        html += `<li>${esc(b.text)}</li>`;
+      }
+      else if (b.type === "skill") html += `<p class="rp-skill"><strong>${esc(b.label)}:</strong> ${esc(b.text)}</p>`;
+      else html += `<p class="rp-para">${esc(b.text)}</p>`;
+    }
+    if (inList) html += "</ul>";
+    return `<div class="rp-page" aria-label="Resume preview">${html}</div>`;
+  }
+
   function tailorResultHTML(d) {
     return `
       <div class="card" id="tailor-result" style="margin-top:1rem">
         <h3>Your tailored resume</h3>
         <p class="small muted">Wording: ${d.source === "ai" ? "AI-refined, with every number and tool checked against your resume" : "rule-based (AI is not configured)"}</p>
         <ul class="small">${d.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
-        ${d.placeholder_count ? `<p class="small muted">${esc(d.placeholder_count)} bracketed item(s) need your details before you send it.</p>` : ""}
+        ${d.results_needed && d.results_needed.length ? `
+          <details class="small" style="margin:.4rem 0 .8rem"><summary>${esc(d.results_needed.length)} bullet(s) need a measurable result (add one only if it is true)</summary>
+            <ol>${d.results_needed.map((b) => `<li>${esc(b)}</li>`).join("")}</ol>
+          </details>` : ""}
         <div class="row" style="gap:.6rem;margin:.6rem 0">
           <button class="btn" type="button" id="tailor-dl-docx">Download .docx</button>
           <button class="btn ghost" type="button" id="tailor-dl-md">Download .md</button>
         </div>
-        <pre class="small" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(d.markdown)}</pre>
+        ${previewHTML(d.preview || [])}
       </div>`;
   }
 

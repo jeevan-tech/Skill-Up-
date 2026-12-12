@@ -6,6 +6,7 @@ import uuid
 import zipfile
 from xml.etree import ElementTree
 
+from . import resume_structure as structure
 from .errors import ApiError
 
 MAX_UPLOAD_BYTES = 3 * 1024 * 1024
@@ -138,15 +139,13 @@ def jd_terms(jd_text: str) -> list[str]:
 
 
 def _bullets(resume_text: str) -> list[str]:
-    bullets = []
-    for line in resume_text.splitlines():
-        # Contact headers ("Name | email | Title") are not experience bullets.
-        if "@" in line or "|" in line:
-            continue
-        cleaned = BULLET_PREFIX.sub("", line).strip()
-        if len(cleaned) >= 25:
-            bullets.append(cleaned)
-    return bullets
+    """Experience bullets only. Summary, skills, job headers, dates and contact lines are excluded."""
+    bullets = structure.experience_bullets(resume_text)
+    if bullets:
+        return bullets
+    # Plain paragraphs with no headings or bullet markers: fall back to substantial lines.
+    return [line.strip() for line in resume_text.splitlines()
+            if "@" not in line and "|" not in line and len(line.strip()) >= 25]
 
 
 # Public helpers used by the tailored-resume writer.
@@ -271,11 +270,10 @@ def audit(resume_text: str, jd_text: str, company: str, role: str) -> dict:
 
     rewrites = []
     for bullet in [b for b in bullets if not _is_quantified(b)][:3]:
-        used_tech = [t for t in matched if resume_matches[t].search(bullet)]
-        tech_clause = f", by using {used_tech[0]}" if used_tech else ", by doing [specific technical work]"
+        # Keep the candidate's own wording and only add the result they must supply.
         rewrites.append({
             "before": bullet,
-            "after": f"Accomplished [specific outcome] as measured by [metric you can verify, e.g. latency, cost, or users]{tech_clause}.",
+            "after": f"{bullet.rstrip('.')}, resulting in [measurable outcome: %, time saved, cost, or users].",
         })
 
     improvements = []

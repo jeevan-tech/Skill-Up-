@@ -222,3 +222,17 @@ pre.plan { font-family: var(--mono); font-size: .8rem; color: var(--muted); back
   .nav a { white-space: nowrap; }
   .score-meter { grid-template-columns: 1fr; }
 }
+
+/* Resume preview: a light "paper" page so the draft reads like the real document. */
+.rp-page { background: #ffffff; color: #222222; border-radius: 10px; padding: 1.1rem 1.3rem; max-height: 560px; overflow: auto; font-size: .86rem; line-height: 1.45; }
+.rp-name { color: #1f3864; margin: 0 0 .15rem; font-size: 1.35rem; letter-spacing: .02em; }
+.rp-line { color: #555555; margin: 0 0 .15rem; font-size: .8rem; }
+.rp-heading { color: #1f3864; font-size: .8rem; letter-spacing: .08em; text-transform: uppercase; margin: .9rem 0 .35rem; padding-bottom: .2rem; border-bottom: 1.5px solid #1f3864; }
+.rp-job { display: flex; justify-content: space-between; gap: 1rem; margin: .55rem 0 0; }
+.rp-date { color: #555555; white-space: nowrap; }
+.rp-role { margin: .05rem 0 .15rem; }
+.rp-desc { color: #555555; margin: 0 0 .25rem; }
+.rp-bullets { margin: .1rem 0 .3rem 1.1rem; padding: 0; }
+.rp-bullets li { margin: .08rem 0; }
+.rp-skill { margin: .2rem 0; }
+.rp-para { margin: .3rem 0; }

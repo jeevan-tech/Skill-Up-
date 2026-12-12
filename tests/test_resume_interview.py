@@ -61,7 +61,7 @@ def test_weak_resume_gets_specific_mistakes_and_rewrites():
     assert "Most bullets lack measurable impact" in titles
     assert any("Responsible" in t for t in titles)
     assert weak["rewrites"], "bullets without metrics must get XYZ rewrites"
-    assert "[metric you can verify" in weak["rewrites"][0]["after"]  # no invented numbers
+    assert "[measurable outcome" in weak["rewrites"][0]["after"]  # no invented numbers
 
 
 def test_rewrites_never_invent_numbers():

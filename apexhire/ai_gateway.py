@@ -68,21 +68,35 @@ def _call_model(prompt: str) -> str | None:
     return None
 
 
-def rewrite_bullets(bullets: list[str], role: str, company: str, keywords: list[str]) -> list[str | None] | None:
-    """Return one reworded candidate per bullet (None where unusable), or None if AI is unavailable.
+def rewrite_items(items: list[dict], role: str, company: str, keywords: list[str]) -> dict[str, str] | None:
+    """Return {id: reworded text} for the given items, or None if AI is unavailable.
 
-    The caller must still check every rewrite against its source bullet before using it.
+    Items are resume bullets and an optional summary. The caller checks every rewrite against its
+    original before using it; nothing returned here is trusted as-is.
     """
     if provider() == "none" or (provider() == "gemini" and not os.environ.get("GEMINI_API_KEY")):
         return None
-    numbered = [{"id": i, "text": text[:400]} for i, text in enumerate(bullets[:40])]
+    payload = [{"id": str(item["id"]), "text": str(item["text"])[:800]} for item in items[:45]]
     prompt = (
-        "You rewrite resume bullets for one job. Rules: use only facts, tools, skills and numbers that appear "
-        "in the original bullet. Never add a skill, tool, employer, date or number. Start with a strong past-tense "
-        "or present-tense action verb. Keep each bullet under 220 characters. "
-        "Return JSON: {\"bullets\": [{\"id\": <int>, \"text\": <string>}]} with one entry per input id.\n"
-        f"Target role: {role} at {company}. Job keywords: {', '.join(keywords) or 'none listed'}.\n"
-        f"Bullets: {json.dumps(numbered)}"
+        "You are a senior technical recruiter who has placed engineers at top companies. Rewrite each item below "
+        "so the candidate looks as strong as their real experience allows for this exact job.\n"
+        "Rules, all required:\n"
+        "1. Facts only. Every number, tool, skill, employer, title and date in your output must already appear "
+        "in that item. Never add technology, scale or results.\n"
+        "2. Bullets: one line under 200 characters. Start with a strong past-tense action verb such as Built, "
+        "Designed, Led, Reduced, Automated, Migrated or Owned. Name what was built and the specific tools or systems "
+        "from the item. Remove filler such as 'responsible for', 'helped', 'worked on', 'assisted', 'involved in', "
+        "'various' and 'etc'.\n"
+        "3. Match the job's language only where the item supports it. If the job says 'incident response' and the "
+        "item describes incidents, use the job's term. Never use a term the item does not support.\n"
+        "4. Summary: two or three plain sentences, no first person, leading with the candidate's strongest "
+        "match for this job. Use only facts from the summary item.\n"
+        "5. Never use these words: results-driven, passionate, dynamic, synergy, leveraged, spearheaded, seamless, "
+        "robust, cutting-edge, proven track record, go-getter, guru, rockstar.\n"
+        "Return JSON only, in this shape: {\"items\": [{\"id\": \"<same id>\", \"text\": \"<rewritten text>\"}]} "
+        "with one entry per input id.\n"
+        f"Target job: {role} at {company}. Job keywords: {', '.join(keywords) or 'none listed'}.\n"
+        f"Items: {json.dumps(payload)}"
     )
     try:
         raw = _call_model(prompt)
@@ -90,13 +104,13 @@ def rewrite_bullets(bullets: list[str], role: str, company: str, keywords: list[
     except (OSError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
         log.warning("AI resume rewrite unavailable: %s", exc)
         return None
-    if not isinstance(parsed, dict) or not isinstance(parsed.get("bullets"), list):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
         return None
-    by_id: dict[int, str] = {}
-    for item in parsed["bullets"]:
-        if isinstance(item, dict) and isinstance(item.get("id"), int) and isinstance(item.get("text"), str):
-            by_id[item["id"]] = item["text"]
-    return [by_id.get(i) for i in range(len(bullets))]
+    result: dict[str, str] = {}
+    for entry in parsed["items"]:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and isinstance(entry.get("text"), str):
+            result[entry["id"]] = entry["text"]
+    return result
 
 
 def enrich_feedback(question: str, answer: str, deterministic: dict) -> dict | None:
