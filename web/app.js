@@ -480,6 +480,7 @@
     return `
       <div class="card" id="tailor-result" style="margin-top:1rem">
         <h3>Your tailored resume</h3>
+        <p class="small muted">Wording: ${d.source === "ai" ? "AI-refined, with every number and tool checked against your resume" : "rule-based (AI is not configured)"}</p>
         <ul class="small">${d.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
         ${d.placeholder_count ? `<p class="small muted">${esc(d.placeholder_count)} bracketed item(s) need your details before you send it.</p>` : ""}
         <div class="row" style="gap:.6rem;margin:.6rem 0">

@@ -12,6 +12,7 @@ import re
 import zipfile
 from xml.sax.saxutils import escape
 
+from . import ai_gateway
 from . import resume as resume_mod
 
 WEAK_OPENERS = [
@@ -62,7 +63,42 @@ def _slug(value: str) -> str:
     return cleaned[:60] or "resume"
 
 
-def build_draft(resume_text: str, audit: dict) -> dict:
+def _numbers(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?", text))
+
+
+def _terms(text: str) -> set[str]:
+    return {label for label in resume_mod.lexicon_labels() if resume_mod.term_present(label, text)}
+
+
+def accept_rewrite(source: str, candidate: object) -> str | None:
+    """Keep an AI rewrite only if it adds no number, skill, or tool that the source bullet lacks."""
+    if not isinstance(candidate, str):
+        return None
+    text = " ".join(candidate.split()).strip()
+    if not text or len(text) > 300 or "@" in text or "|" in text or len(text.split()) < 4:
+        return None
+    if not _numbers(text) <= _numbers(source):
+        return None
+    if not _terms(text) <= _terms(source):
+        return None
+    return text[:1].upper() + text[1:].rstrip(".")
+
+
+def ai_rewrites(resume_text: str, audit: dict) -> tuple[list[str | None], str]:
+    """Return (rewrites aligned with experience bullets, source label). Source is 'ai' or 'rules'."""
+    bullets = resume_mod.experience_bullets(resume_text)
+    none_list: list[str | None] = [None] * len(bullets)
+    raw = ai_gateway.rewrite_bullets(bullets, audit["role"], audit["company"],
+                                     audit["matched_keywords"] + audit["missing_keywords"])
+    if not raw:
+        return none_list, "rules"
+    checked = [accept_rewrite(source, candidate) for source, candidate in zip(bullets, raw)]
+    return checked, ("ai" if any(checked) else "rules")
+
+
+def build_draft(resume_text: str, audit: dict, ai_lines: list[str | None] | None = None,
+                source: str = "rules") -> dict:
     name, contact = _header(resume_text)
     role = audit["role"]
     company = audit["company"]
@@ -75,11 +111,12 @@ def build_draft(resume_text: str, audit: dict) -> dict:
     def relevance(text: str) -> int:
         return sum(1 for label in jd_labels if resume_mod.term_present(label, text))
 
-    ordered = sorted(bullets, key=lambda b: -relevance(b))  # stable: keeps original order on ties
+    paired = list(zip(bullets, ai_lines or [None] * len(bullets)))
+    ordered = sorted(paired, key=lambda pair: -relevance(pair[0]))  # stable: keeps original order on ties
     experience: list[str] = []
     needs_result: list[str] = []
-    for bullet in ordered:
-        line = _rewrite(bullet)
+    for bullet, ai_line in ordered:
+        line = ai_line or _rewrite(bullet)
         if resume_mod.is_quantified(bullet):
             experience.append(line + ".")
         else:
@@ -93,6 +130,8 @@ def build_draft(resume_text: str, audit: dict) -> dict:
         "Check every line against your real experience before you send this.",
         "Experience bullets are not grouped under job titles, companies, or dates, because the draft cannot tell which bullet belongs to which job. Group them by hand.",
     ]
+    if source == "ai":
+        notes.append("Bullet wording was refined by AI. Every number and tool in each rewritten bullet was checked against your original bullet, and any bullet that failed the check kept its original wording. Still read each line before you send it.")
     if needs_result:
         notes.append(f"{len(needs_result)} bullet(s) need a measurable result. Each one is marked in brackets.")
     if missing:
@@ -180,8 +219,10 @@ def to_docx(draft: dict) -> bytes:
 
 
 def draft_payload(resume_text: str, audit: dict) -> dict:
-    draft = build_draft(resume_text, audit)
+    ai_lines, source = ai_rewrites(resume_text, audit)
+    draft = build_draft(resume_text, audit, ai_lines, source)
     return {
+        "source": source,
         "markdown": draft["markdown"],
         "notes": draft["notes"],
         "placeholder_count": draft["placeholder_count"],

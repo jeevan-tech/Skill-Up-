@@ -124,3 +124,122 @@ def test_old_audits_without_text_are_refused(user):
     status, body = call(db, "POST", f"/api/resume/audits/{audit['id']}/tailor", {"confirmed": True}, token=token)
     assert status == 409
     assert "Run a new audit" in body["error"]
+
+
+# ---- AI rewrite path (model call is always mocked; no network) ----
+
+import json as _json
+import urllib.error
+
+from apexhire import ai_gateway
+
+FAKE_KEY = "TEST-KEY-DO-NOT-LEAK-123"
+
+
+def _ai_reply(bullets):
+    return _json.dumps({"bullets": [{"id": i, "text": t} for i, t in enumerate(bullets)]})
+
+
+def _setup_gemini(monkeypatch, reply):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: reply)
+
+
+def test_valid_ai_rewrite_is_used(monkeypatch):
+    source_bullets = resume.experience_bullets(RESUME)
+    reply = _ai_reply([
+        "Built a Python payments service on PostgreSQL that cut p99 latency by 38% across 2M requests per day.",
+        "Designed Redis-backed rate limiting for 12 services that reduced 429 incidents by 70%.",
+        "Maintained internal scripts for the engineering team.",
+        "Supported database migrations and dashboard work.",
+    ])
+    _setup_gemini(monkeypatch, reply)
+    payload = tailor.draft_payload(RESUME, _audit())
+    assert payload["source"] == "ai"
+    assert "Maintained internal scripts for the engineering team" in payload["markdown"]
+    assert "Designed Redis-backed rate limiting for 12 services that reduced 429 incidents by 70%" in payload["markdown"]
+    assert any("refined by AI" in n for n in payload["notes"])
+    assert len(source_bullets) == 4
+
+
+def test_ai_invented_number_falls_back_for_that_bullet_only(monkeypatch):
+    reply = _ai_reply([
+        "Built a Python payments service that cut p99 latency by 60% across 5M requests.",  # invented 60, 5
+        "Designed Redis-backed rate limiting for 12 services that reduced 429 incidents by 70%.",
+        "Maintained internal scripts for the engineering team.",
+        "Supported database migrations and dashboard work.",
+    ])
+    _setup_gemini(monkeypatch, reply)
+    markdown = tailor.draft_payload(RESUME, _audit())["markdown"]
+    assert "60%" not in markdown and "5M" not in markdown
+    assert "Built a Python payments service on PostgreSQL that cut p99 latency by 38%" in markdown
+    assert "Designed Redis-backed rate limiting" in markdown
+
+
+def test_ai_invented_skill_is_rejected(monkeypatch):
+    reply = _ai_reply([
+        "Built a Python payments service on PostgreSQL and Kafka that cut p99 latency by 38%.",
+        "Designed Redis-backed rate limiting for 12 services that reduced 429 incidents by 70%.",
+        "Maintained internal scripts for the engineering team.",
+        "Supported database migrations and dashboard work.",
+    ])
+    _setup_gemini(monkeypatch, reply)
+    markdown = tailor.draft_payload(RESUME, _audit())["markdown"]
+    assert "Kafka" not in markdown
+    assert "Built a Python payments service on PostgreSQL that cut p99 latency by 38%" in markdown
+
+
+def test_ai_contact_text_or_empty_output_is_rejected(monkeypatch):
+    reply = _ai_reply(["Ana Rivera | ana@example.com", "", "x", ""])
+    _setup_gemini(monkeypatch, reply)
+    payload = tailor.draft_payload(RESUME, _audit())
+    assert payload["source"] == "rules"
+    assert "ana@example.com | " not in payload["markdown"].split("## Summary")[1]
+
+
+def test_no_provider_means_no_model_call(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "none")
+
+    def boom(prompt):
+        raise AssertionError("model must not be called")
+
+    monkeypatch.setattr(ai_gateway, "_call_model", boom)
+    payload = tailor.draft_payload(RESUME, _audit())
+    assert payload["source"] == "rules"
+
+
+def test_gemini_without_key_means_no_model_call(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    def boom(prompt):
+        raise AssertionError("model must not be called")
+
+    monkeypatch.setattr(ai_gateway, "_call_model", boom)
+    assert tailor.draft_payload(RESUME, _audit())["source"] == "rules"
+
+
+def test_network_failure_and_bad_json_fall_back_to_rules(monkeypatch):
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+
+    def down(prompt):
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr(ai_gateway, "_call_model", down)
+    assert tailor.draft_payload(RESUME, _audit())["source"] == "rules"
+
+    _setup_gemini(monkeypatch, "not json at all")
+    assert tailor.draft_payload(RESUME, _audit())["source"] == "rules"
+
+
+def test_api_response_never_contains_the_key(user, monkeypatch):
+    db, token, _ = user
+    _setup_gemini(monkeypatch, _ai_reply(["Built a Python service on PostgreSQL that cut p99 latency by 38%."]))
+    _, audit = call(db, "POST", "/api/resume/audit", {"company": "Acme", "role": "R",
+                    "jd_text": JD, "resume_text": RESUME}, token=token)
+    status, body = call(db, "POST", f"/api/resume/audits/{audit['id']}/tailor", {"confirmed": True}, token=token)
+    assert status == 200
+    assert FAKE_KEY not in _json.dumps(body)
+    assert body["source"] in ("ai", "rules")

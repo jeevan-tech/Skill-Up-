@@ -154,6 +154,10 @@ experience_bullets = _bullets
 _LEXICON_BY_LABEL = dict(_LEXICON_RE)
 
 
+def lexicon_labels() -> list[str]:
+    return list(_LEXICON_BY_LABEL.keys())
+
+
 def term_present(label: str, text: str) -> bool:
     return bool(_LEXICON_BY_LABEL[label].search(text))
 

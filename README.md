@@ -22,7 +22,7 @@ Environment variables:
 | `PORT` | `8080` | HTTP port |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only behind TLS and a reverse proxy |
 | `APEXHIRE_DB` | `data/apexhire.db` | SQLite database file |
-| `AI_PROVIDER` | `none` | `none`, `ollama`, or `gemini`. Only rewrites feedback wording, never the grade |
+| `AI_PROVIDER` | `none` | `none`, `ollama`, or `gemini`. Rewrites interview feedback wording and tailored resume bullets. Never the grade. Tailored bullets must pass a check that adds no new number or skill |
 | `OLLAMA_URL` / `OLLAMA_MODEL` | `http://localhost:11434` / `llama3.1:8b` | Local zero-token model |
 | `GEMINI_API_KEY` / `GEMINI_MODEL` | none / `gemini-2.5-flash` | Cloud model |
 
