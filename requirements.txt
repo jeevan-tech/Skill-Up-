@@ -1,0 +1,5 @@
+# Runtime: none. Skill Up runs on the Python standard library.
+# Optional: PDF resume uploads need pypdf.
+pypdf>=4.0
+# Tests only.
+pytest>=8.0
