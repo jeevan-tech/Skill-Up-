@@ -1,0 +1,227 @@
+"""Interview round tests. The AI model is always mocked, so nothing here touches the network."""
+import json
+
+from apexhire import ai_gateway, rounds
+from tests.conftest import call
+
+FAKE_KEY = "TEST-KEY-DO-NOT-LEAK-789"
+
+RESUME = """ALEX MORGAN
+Platform engineer with 8 years running cloud systems.
+EXPERIENCE
+Acme Cloud | Austin, TX | Mar 2021 – Present
+Site Reliability Engineer
+- Built Kubernetes platform services that cut deploy time by 40%.
+- Automated Terraform modules for 30 environments and reduced drift incidents by 60%.
+- Ran Prometheus and Grafana monitoring and led incident response for payments.
+- Wrote Python tooling for release checks.
+"""
+
+JD = """Senior Site Reliability Engineer at Initech. You will own Kubernetes clusters, Terraform, CI/CD pipelines,
+observability with Prometheus, Kafka event streams, and on-call incident response."""
+
+
+def _create(db, token, **overrides):
+    body = {"company": "Initech", "role": "Senior Site Reliability Engineer", "level": "easy",
+            "jd_text": JD, "resume_text": RESUME}
+    body.update(overrides)
+    return call(db, "POST", "/api/rounds", body, token=token)
+
+
+STRONG = ("I built and led the experience delivering the Kubernetes platform with Terraform and Python. "
+          "Because the old deploys were slow, I chose a trade-off to automate them and the result reduced "
+          "deploy time by 40 percent. During an incident with Prometheus alerts I did root cause analysis, "
+          "fixed the cause, restored service, and added a check so it could not happen again.")
+WEAK = "I don't really know."
+
+
+def _answer_all(db, token, round_id, text):
+    status, body = None, None
+    for _ in range(6):
+        status, body = call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": text}, token=token)
+        assert status == 200, body
+        if body.get("finished"):
+            break
+    return body
+
+
+def test_round_is_planned_from_resume_and_job(user):
+    db, token, _ = user
+    status, body = _create(db, token)
+    assert status == 200
+    assert body["level"] == "easy"
+    assert body["current"]["kind"] == "intro"
+    assert body["current"]["idx"] == 0
+    assert body["current"]["total"] == 6
+    assert body["current"]["question"]
+
+
+def test_plan_shape_and_gap_topic():
+    plan = rounds.plan_round(RESUME, JD, "easy", None)
+    kinds = [t["kind"] for t in plan]
+    assert kinds == ["intro", "technical", "technical", "gap", "behavioral", "closing"]
+    tech = {plan[1]["topic"].lower(), plan[2]["topic"].lower()}
+    assert tech <= {"kubernetes", "terraform", "prometheus", "ci/cd", "kafka", "observability", "python",
+                    "grafana", "incident response"} | {"the core systems in this role"}
+    assert plan[3]["topic"] == "Kafka"  # a requirement the resume does not show
+    assert plan[4]["topic"] == "incident"  # the job asks for on-call incident response
+
+
+def test_no_question_repeats_across_rounds(user):
+    db, token, _ = user
+    seen = []
+    for _ in range(3):
+        status, body = _create(db, token)
+        assert status == 200
+        round_id = body["id"]
+        status, detail = call(db, "GET", f"/api/rounds/{round_id}", token=token)
+        assert status == 200
+        seen.extend(t["question"] for t in detail["turns"])
+        _answer_all(db, token, round_id, STRONG)
+    normalized = [q.strip().lower() for q in seen]
+    assert len(normalized) == len(set(normalized))
+
+
+def test_strong_answer_raises_the_next_technical_question_and_weak_lowers_it(user):
+    db, token, _ = user
+    status, body = _create(db, token, level="easy")
+    status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=token)
+    assert status == 200
+    assert body["current"]["difficulty"] == "hard"
+
+    status, body = _create(db, token, level="hard")
+    status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": WEAK}, token=token)
+    assert status == 200
+    assert body["last"]["score"] == 0
+    assert body["current"]["difficulty"] == "easy"
+
+
+def test_every_round_ends_with_score_summary_and_plan(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    finished = _answer_all(db, token, body["id"], STRONG)
+    assert finished["finished"] is True
+    assert finished["current"] is None
+    assert isinstance(finished["total_score"], int)
+    summary = finished["summary"]
+    assert summary["total_score"] == finished["total_score"]
+    assert len(summary["turn_scores"]) == 6
+    assert summary["how_to_get_job"]
+    assert "Kafka" in summary["unmentioned"]  # never mentioned in the answers
+
+
+def test_answers_cannot_be_added_after_the_round_ends(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    _answer_all(db, token, body["id"], STRONG)
+    status, err = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=token)
+    assert status == 409
+
+
+def test_next_round_reconsiders_what_was_weak(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    finished = _answer_all(db, token, body["id"], WEAK)  # nothing mentioned, so everything is unmentioned
+    assert "Kafka" in finished["summary"]["unmentioned"]
+    _, second = _create(db, token)
+    assert second["current"] is not None
+    from apexhire.db import connect
+    with connect(db) as conn:
+        stored = conn.execute("SELECT plan_json FROM interview_rounds WHERE id = ?", (second["id"],)).fetchone()
+    plan = json.loads(stored["plan_json"])
+    assert plan[1]["topic"] == "Kafka"  # the requirement the candidate skipped is asked first this time
+
+
+def test_feedback_is_saved_and_changes_the_recommended_level(user):
+    db, token, _ = user
+    _, body = _create(db, token, level="easy")
+    _answer_all(db, token, body["id"], STRONG)
+    status, saved = call(db, "POST", f"/api/rounds/{body['id']}/feedback",
+                         {"confidence": 4, "clarity": 3, "difficulty_felt": "too_easy", "notes": "Too gentle."},
+                         token=token)
+    assert status == 200
+    assert saved["next_level"] == "hard"
+    status, listing = call(db, "GET", "/api/rounds", token=token)
+    assert listing["recommended_level"] == "hard"
+    assert listing["rounds"][0]["difficulty_felt"] == "too_easy"
+
+
+def test_feedback_validation_and_order(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    assert call(db, "POST", f"/api/rounds/{body['id']}/feedback",
+                {"confidence": 3, "clarity": 3, "difficulty_felt": "right"}, token=token)[0] == 409
+    _answer_all(db, token, body["id"], STRONG)
+    assert call(db, "POST", f"/api/rounds/{body['id']}/feedback",
+                {"confidence": 9, "clarity": 3, "difficulty_felt": "right"}, token=token)[0] == 400
+    assert call(db, "POST", f"/api/rounds/{body['id']}/feedback",
+                {"confidence": 3, "clarity": 3, "difficulty_felt": "perfect"}, token=token)[0] == 400
+
+
+def test_rounds_are_private_to_the_owner(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    other = call(db, "POST", "/api/auth/register",
+                 {"email": "rival@example.com", "name": "Rival", "password": "Rival-pass-123"})[1]
+    assert call(db, "GET", f"/api/rounds/{body['id']}", token=other["token"])[0] == 404
+    assert call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=other["token"])[0] == 404
+    assert call(db, "GET", "/api/rounds", token=other["token"])[1]["rounds"] == []
+
+
+def test_input_validation(user):
+    db, token, _ = user
+    assert _create(db, token, level="expert")[0] == 400
+    assert _create(db, token, jd_text="")[0] == 400
+    assert _create(db, token, company="")[0] == 400
+    assert _create(db, token, resume_text="")[0] == 400
+    _, body = _create(db, token)
+    assert call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": "x" * 4001}, token=token)[0] == 400
+
+
+def test_ai_question_is_used_when_valid(user, monkeypatch):
+    db, token, _ = user
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: json.dumps(
+        {"question": "How would you run Kubernetes upgrades for Initech without downtime?"}))
+    status, body = _create(db, token)
+    assert status == 200
+    assert body["current"]["question"].startswith("How would you run Kubernetes upgrades")
+    assert FAKE_KEY not in json.dumps(body)
+
+
+def test_ai_question_that_repeats_or_ignores_the_topic_falls_back_to_the_bank(user, monkeypatch):
+    db, token, _ = user
+    monkeypatch.setenv("AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: json.dumps(
+        {"question": "Tell me about yourself and what you like to do on weekends please."}))
+    status, body = _create(db, token)
+    assert status == 200
+    assert "weekends" not in body["current"]["question"]  # bank question used instead
+    _, detail = call(db, "GET", f"/api/rounds/{body['id']}", token=token)
+    assert detail["turns"][0]["source"] == "bank"
+
+
+def test_ai_unavailable_uses_the_bank_without_a_model_call(user, monkeypatch):
+    db, token, _ = user
+    monkeypatch.setenv("AI_PROVIDER", "none")
+
+    def boom(prompt):
+        raise AssertionError("model must not be called")
+
+    monkeypatch.setattr(ai_gateway, "_call_model", boom)
+    status, body = _create(db, token)
+    assert status == 200
+    assert body["current"]["question"]
+
+
+def test_bank_variants_do_not_repeat_for_the_same_user(user):
+    asked = set()
+    texts = set()
+    for _ in range(12):
+        text = rounds.bank_question("technical", "easy", "kubernetes", "SRE", "Initech", asked)
+        assert text.lower() not in asked
+        asked.add(text.lower())
+        texts.add(text)
+    assert len(texts) == 12

@@ -754,6 +754,7 @@
     const preselect = session.drillAxis && AXES.includes(session.drillAxis) ? session.drillAxis : "";
     session.drillAxis = null;
     view.innerHTML = `
+      <section class="card strong" id="rounds-host" style="margin-bottom:1rem" aria-label="Interview rounds"></section>
       <div class="page-head"><div><h1>Round 2 · Interview Studio</h1>
         <p class="muted">${esc(profile.track_label)} · questions never repeat for your account and adapt to your scores.</p></div>
         <div class="row"><label class="sr-only" for="st-axis">Skill axis</label>
@@ -779,6 +780,12 @@
           <button class="btn" type="button" id="sql-run">Run and grade</button></div>
         <div id="sql-result" aria-live="polite" style="margin-top:.8rem"></div>
       </section>`;
+
+    if (window.SkillUpRounds) {
+      window.SkillUpRounds.mount($("#rounds-host"), {
+        api: api, esc: esc, toast: toast,
+      });
+    }
 
     const sqlSelect = $("#sql-challenge");
     const syncPrompt = () => {

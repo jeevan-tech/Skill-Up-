@@ -138,3 +138,18 @@ def enrich_feedback(question: str, answer: str, deterministic: dict) -> dict | N
     if not (isinstance(strength, str) and isinstance(improvement, str)):
         return None
     return {"strength_note": strength[:MAX_FIELD_CHARS], "improvement_area": improvement[:MAX_FIELD_CHARS]}
+
+
+def generate_question(prompt: str) -> str | None:
+    """Return one interview question from the model, or None if AI is unavailable or the reply is unusable."""
+    if provider() == "none" or (provider() == "gemini" and not os.environ.get("GEMINI_API_KEY")):
+        return None
+    try:
+        raw = _call_model(prompt)
+        parsed = json.loads(raw) if raw else None
+    except (OSError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
+        log.warning("AI interview question unavailable: %s", exc)
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("question"), str):
+        return None
+    return parsed["question"]

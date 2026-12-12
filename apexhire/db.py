@@ -83,6 +83,39 @@ CREATE TABLE IF NOT EXISTS passports (
     issued_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_qa_answered ON qa_items (user_id, answered_at);
+
+CREATE TABLE IF NOT EXISTS interview_rounds (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    company TEXT NOT NULL,
+    role TEXT NOT NULL,
+    level TEXT NOT NULL,
+    jd_text TEXT NOT NULL,
+    resume_text TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    setup_json TEXT NOT NULL DEFAULT '{}',
+    feedback_json TEXT,
+    total_score INTEGER,
+    summary_json TEXT
+);
+CREATE TABLE IF NOT EXISTS interview_turns (
+    round_id TEXT NOT NULL REFERENCES interview_rounds(id),
+    idx INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    difficulty TEXT NOT NULL,
+    axis TEXT NOT NULL,
+    question TEXT NOT NULL,
+    source TEXT NOT NULL,
+    answer TEXT,
+    score INTEGER,
+    feedback_json TEXT,
+    answered_at TEXT,
+    PRIMARY KEY (round_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_rounds_user ON interview_rounds(user_id, created_at);
 """
 
 

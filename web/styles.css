@@ -236,3 +236,16 @@ pre.plan { font-family: var(--mono); font-size: .8rem; color: var(--muted); back
 .rp-bullets li { margin: .08rem 0; }
 .rp-skill { margin: .2rem 0; }
 .rp-para { margin: .3rem 0; }
+
+/* Interview rounds */
+.rnd-video { width: 100%; max-height: 260px; border-radius: 10px; background: #000; }
+.rnd-total { font-size: 2.6rem; font-weight: 700; min-width: 4.5rem; text-align: center; color: #7dd3fc; }
+.rnd-axis { display: grid; grid-template-columns: 9rem 1fr 2.5rem; gap: .6rem; align-items: center; margin: .35rem 0; font-size: .85rem; }
+.rnd-bar { height: .5rem; border-radius: 999px; background: rgba(255,255,255,.12); overflow: hidden; }
+.rnd-bar > div { height: 100%; background: linear-gradient(90deg, #38bdf8, #a78bfa); }
+.rnd-turn { border-top: 1px solid rgba(255,255,255,.1); padding: .6rem 0; }
+.rnd-turn summary { cursor: pointer; font-weight: 600; }
+.rnd-player { margin-top: .5rem; }
+@media (max-width: 640px) { .rnd-axis { grid-template-columns: 7rem 1fr 2rem; } }
+.rnd-radio { display: inline-flex; align-items: center; gap: .5rem; width: auto; margin: .2rem 1rem .2rem 0; font-weight: 500; }
+.rnd-radio input { width: auto; margin: 0; }
