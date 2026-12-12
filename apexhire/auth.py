@@ -3,11 +3,11 @@ import hashlib
 import hmac
 import re
 import secrets
-import sqlite3
 import threading
 import time
 import uuid
 
+from .db import INTEGRITY_ERRORS
 from .errors import ApiError
 
 PBKDF2_ITERATIONS = 310_000
@@ -100,7 +100,7 @@ def register(conn, email: str, name: str, password: str) -> dict:
             "INSERT INTO users (id, email, name, pw_salt, pw_hash) VALUES (?, ?, ?, ?, ?)",
             (user_id, email, name, salt, pw_hash),
         )
-    except sqlite3.IntegrityError as exc:  # lost a race with a concurrent registration
+    except INTEGRITY_ERRORS as exc:  # lost a race with a concurrent registration
         raise ApiError(409, "An account with this email already exists.") from exc
     from .profile import ensure_profile
 

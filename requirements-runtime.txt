@@ -1,0 +1,2 @@
+# Installed in the container image. Cloud SQL (PostgreSQL) driver; SQLite needs nothing.
+psycopg[binary]>=3.2,<4

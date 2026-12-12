@@ -1,6 +1,8 @@
 """SQLite persistence layer (standard library only)."""
 import os
+import re
 import sqlite3
+import time
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -119,12 +121,90 @@ CREATE INDEX IF NOT EXISTS idx_rounds_user ON interview_rounds(user_id, created_
 """
 
 
-def default_db_path() -> str:
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.environ.get("APEXHIRE_DB", os.path.join(root, "data", "apexhire.db"))
+PG_PREFIXES = ("postgres://", "postgresql://")
+NOW_UTC_SQL = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+_LITERAL = re.compile(r"('(?:[^']|'')*')")
+
+try:  # The PostgreSQL driver is optional: local development and tests run on SQLite.
+    import psycopg
+    from psycopg.rows import dict_row
+    INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
+except ImportError:  # pragma: no cover - depends on installed packages
+    psycopg = None
+    dict_row = None
+    INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+
+
+def is_postgres(target: str) -> bool:
+    return str(target).startswith(PG_PREFIXES)
+
+
+def pg_sql(sql: str, has_params: bool = True) -> str:
+    """Translate the SQLite dialect this app uses into PostgreSQL."""
+    sql = sql.replace("datetime('now')", NOW_UTC_SQL)
+    if re.search(r"INSERT\s+OR\s+IGNORE\s+INTO", sql, re.IGNORECASE):
+        sql = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", sql, flags=re.IGNORECASE)
+        sql = sql.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+    if not has_params:
+        return sql
+    out = []
+    for index, piece in enumerate(_LITERAL.split(sql)):
+        if index % 2:  # inside a '...' literal: only escape % for the driver
+            out.append(piece.replace("%", "%%"))
+        else:
+            out.append(piece.replace("%", "%%").replace("?", "%s"))
+    return "".join(out)
+
+
+def _pg_statements(script: str) -> list:
+    script = re.sub(r"\bREAL\b", "DOUBLE PRECISION", script)
+    return [part.strip() for part in script.split(";") if part.strip()]
+
+
+class _PgConnection:
+    """Gives a PostgreSQL connection the same execute/commit surface as sqlite3."""
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, params=()):
+        params = tuple(params)
+        cur = self._raw.cursor()
+        if params:
+            cur.execute(pg_sql(sql), params)
+        else:
+            cur.execute(pg_sql(sql, has_params=False))
+        return cur
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+    def close(self):
+        self._raw.close()
+
+
+def _require_driver() -> None:
+    if psycopg is None:
+        raise RuntimeError("DATABASE_URL points at PostgreSQL but the psycopg package is not installed.")
 
 
 def init_db(path: str) -> None:
+    if is_postgres(path):
+        _require_driver()
+        for attempt in range(3):  # several instances may start at once and race on CREATE ... IF NOT EXISTS
+            try:
+                with psycopg.connect(path) as raw:
+                    with raw.cursor() as cur:
+                        for statement in _pg_statements(SCHEMA):
+                            cur.execute(pg_sql(statement, has_params=False))
+                return
+            except psycopg.Error:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
     if path != ":memory:":
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     conn = sqlite3.connect(path)
@@ -139,9 +219,13 @@ def init_db(path: str) -> None:
 
 @contextmanager
 def connect(path: str):
-    conn = sqlite3.connect(path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
+    if is_postgres(path):
+        _require_driver()
+        conn = _PgConnection(psycopg.connect(path, row_factory=dict_row, connect_timeout=10))
+    else:
+        conn = sqlite3.connect(path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
     try:
         yield conn
         conn.commit()
@@ -150,3 +234,11 @@ def connect(path: str):
         raise
     finally:
         conn.close()
+
+
+def default_db_path() -> str:
+    url = os.environ.get("DATABASE_URL", "").strip()
+    if url:
+        return url
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.environ.get("APEXHIRE_DB", os.path.join(root, "data", "apexhire.db"))

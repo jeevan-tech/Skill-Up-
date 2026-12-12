@@ -8,6 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY . .
+RUN pip install --no-cache-dir -r requirements-runtime.txt
 RUN mkdir -p /app/data && useradd --system --uid 10001 skillup && chown -R skillup /app/data
 USER skillup
 
