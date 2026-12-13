@@ -53,7 +53,7 @@ def test_passport_verify_is_public_but_issue_is_not(user):
 def test_ai_gateway_success_replaces_wording_only(user, monkeypatch):
     db, token, _ = user
     monkeypatch.setenv("AI_PROVIDER", "ollama")
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: json.dumps({
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt, **_: json.dumps({
         "strength_note": "Clear trade-off reasoning.", "improvement_area": "Quantify the outcome."}))
     call(db, "PUT", "/api/profile", {"track_id": "backend"}, token=token)
     _, q = call(db, "POST", "/api/interview/next", {}, token=token)
@@ -71,7 +71,7 @@ def test_ai_gateway_failure_falls_back_to_deterministic(user, monkeypatch):
     db, token, _ = user
     monkeypatch.setenv("AI_PROVIDER", "ollama")
 
-    def boom(prompt):
+    def boom(prompt, **_):
         raise TimeoutError("model is slow")
 
     monkeypatch.setattr(ai_gateway, "_call_model", boom)
@@ -86,9 +86,9 @@ def test_ai_gateway_failure_falls_back_to_deterministic(user, monkeypatch):
 def test_ai_gateway_rejects_malformed_model_output(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "ollama")
     base = {"score": 70, "strength_note": "s", "improvement_area": "i"}
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda p: "not json at all")
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda p, **_: "not json at all")
     assert ai_gateway.enrich_feedback("q", "a", base) is None
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda p: json.dumps({"strength_note": 5, "improvement_area": "x"}))
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda p, **_: json.dumps({"strength_note": 5, "improvement_area": "x"}))
     assert ai_gateway.enrich_feedback("q", "a", base) is None
     monkeypatch.setenv("AI_PROVIDER", "none")
     assert ai_gateway.enrich_feedback("q", "a", base) is None

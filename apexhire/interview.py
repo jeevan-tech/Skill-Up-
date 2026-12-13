@@ -267,14 +267,19 @@ def record_answer(conn, user_id: str, question_hash: str, answer: str) -> tuple[
     if len(answer) > 8000:
         raise ApiError(413, "Answer is too long (8,000 characters max).")
     row = conn.execute(
-        "SELECT question_id, answered_at FROM qa_items WHERE user_id = ? AND question_hash = ?",
+        "SELECT question_id, question_text, answered_at FROM qa_items WHERE user_id = ? AND question_hash = ?",
         (user_id, question_hash),
     ).fetchone()
     if row is None:
         raise ApiError(404, "That question is not active. Ask for a new one.")
     if row["answered_at"]:
         raise ApiError(409, "This question was already answered. Ask for a new one.")
-    template = TEMPLATE_BY_ID[row["question_id"]]
+    template = TEMPLATE_BY_ID.get(row["question_id"])
+    if template is None:
+        from . import drills  # drills are built on the interview bank, which imports this module
+        template = drills.template_for(row["question_id"], row["question_text"])
+    if template is None:
+        raise ApiError(404, "That question is not active. Ask for a new one.")
     result = score_answer(template, answer)
     conn.execute(
         """UPDATE qa_items SET candidate_answer = ?, score = ?, category = ?, strength_note = ?,

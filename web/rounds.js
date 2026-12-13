@@ -1,7 +1,9 @@
-/* Interview rounds: setup questionnaire, a live interview room with a talking virtual interviewer, voice and
-   camera, recordings you can watch and download as you go, a results dashboard with charts, and a feedback
+/* Interview rounds: a set-up that fills itself from the resume audit (or an uploaded resume), a live interview room
+   with a photo-real interviewer who speaks, listens, notices when the candidate has finished, and follows up on what
+   they said; camera recordings to watch and download as you go; a results dashboard with charts; and a feedback
    questionnaire. Quick rounds have six questions; full interviews run 45 or 60 minutes in sections.
-   Loaded before app.js; mounted from Interview Studio. Uses window.SkillUpAvatar from avatar.js. */
+   Loaded before app.js; mounted from Interview Studio. Uses window.SkillUpAvatar (avatar.js) and
+   window.SkillUpListener (listen.js). */
 (function () {
   "use strict";
 
@@ -14,19 +16,20 @@
     concepts: "Key concepts covered", structure: "Structure (context, trade-off, numbers, result)",
     depth: "Depth and examples", communication: "Clear delivery",
   };
+  const LEVEL_NAMES = { easy: "Easy", medium: "Medium", hard: "Hard", expert: "Expert" };
+  const LEVELS = ["easy", "medium", "hard", "expert"];
   const FELT = [["too_easy", "Too easy"], ["right", "Just right"], ["too_hard", "Too hard"]];
-  const ACKS = ["Thank you.", "Okay, thanks.", "Got it, thank you.", "Thanks, that's helpful.", "Alright, thank you."];
   const PASS = 70;
   const MARK = "#0ea5e9";  // chart series color, validated against the dark card surface
   const PREFS_KEY = "skillup-interview-prefs";
+  const MAX_UPLOAD = 3 * 1024 * 1024;
 
   let deps = null;
   let host = null;
   let stream = null;
   let recorder = null;
   let chunks = [];
-  let recognizer = null;
-  let listenWanted = false;
+  let listener = null;
   let avatar = null;
   let timer = null;
   let current = null;       // the round payload being answered
@@ -36,6 +39,7 @@
     deps = dependencies;
     host = container;
     window.addEventListener("hashchange", closeRoom);
+    if (window.SkillUpAvatar) window.SkillUpAvatar.preload();
     home();
   }
 
@@ -45,8 +49,9 @@
   function $(selector) { return host.querySelector(selector) || document.querySelector(selector); }
 
   function prefs() {
-    try { return Object.assign({ voice: true, autoMic: true }, JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")); }
-    catch (e) { return { voice: true, autoMic: true }; }
+    const defaults = { voice: true, handsFree: true };
+    try { return Object.assign(defaults, JSON.parse(localStorage.getItem(PREFS_KEY) || "{}")); }
+    catch (e) { return defaults; }
   }
   function savePrefs(next) {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(Object.assign(prefs(), next))); } catch (e) { /* private mode */ }
@@ -100,59 +105,16 @@
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
 
-  // ---------- speech input ----------
-
-  function startListening(textarea, setStatus) {
-    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!Recognition) {
-      setStatus("Speech input works in Chrome and Edge. Type your answer instead.");
-      return null;
-    }
-    const recog = new Recognition();
-    recog.continuous = true;
-    recog.interimResults = true;
-    recog.lang = "en-US";
-    let finalText = textarea.value ? textarea.value.trim() + " " : "";
-    recog.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const piece = event.results[i][0].transcript;
-        if (event.results[i].isFinal) finalText += piece.trim() + " ";
-        else interim += piece;
-      }
-      textarea.value = (finalText + interim).trimStart();
-      textarea.dispatchEvent(new Event("input"));
-    };
-    recog.onend = () => {
-      // Browsers stop after a pause; keep listening until the candidate submits or stops.
-      if (listenWanted && recognizer === recog) {
-        try { finalText = textarea.value ? textarea.value.trim() + " " : ""; recog.start(); return; } catch (e) { /* fall through */ }
-      }
-      setStatus("Microphone off. Edit your answer if needed.");
-    };
-    recog.onerror = (event) => {
-      if (event.error === "no-speech") return;
-      listenWanted = false;
-      setStatus("Microphone input stopped: " + (event.error || "unknown error") + ". You can type instead.");
-    };
-    listenWanted = true;
-    recog.start();
-    setStatus("Listening. Speak your answer; it appears as text you can edit.");
-    return recog;
-  }
-
-  function stopListening() {
-    listenWanted = false;
-    if (recognizer) { try { recognizer.stop(); } catch (e) { /* already stopped */ } recognizer = null; }
-  }
-
   // ---------- camera and recording ----------
 
   async function startCapture(preview) {
-    if (!navigator.mediaDevices || !window.MediaRecorder) return false;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
     if (stream) { preview.srcObject = stream; return true; }
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
       preview.srcObject = stream;
       preview.muted = true;
       await preview.play().catch(() => {});
@@ -164,10 +126,13 @@
   }
 
   function startRecording() {
-    if (!stream || (recorder && recorder.state !== "inactive")) return;
+    if (!stream || !window.MediaRecorder || (recorder && recorder.state !== "inactive")) return;
     chunks = [];
-    const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8,opus") ? "video/webm;codecs=vp8,opus" : "video/webm";
-    recorder = new MediaRecorder(stream, { mimeType: mime });
+    const mime = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm", "video/mp4"]
+      .find((m) => MediaRecorder.isTypeSupported(m)) || "";
+    try {
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch (e) { recorder = null; return; }
     recorder.ondataavailable = (event) => { if (event.data && event.data.size) chunks.push(event.data); };
     recorder.start(1000);
   }
@@ -182,7 +147,7 @@
   }
 
   function stopCapture() {
-    stopListening();
+    if (listener) { listener.destroy(); listener = null; }
     if (recorder && recorder.state !== "inactive") { try { recorder.stop(); } catch (e) { /* ignore */ } }
     recorder = null;
     if (stream) { stream.getTracks().forEach((track) => track.stop()); stream = null; }
@@ -203,7 +168,7 @@
     closeRoom();
     current = null;
     host.innerHTML = `<div class="row between"><div><h2>Interview rounds</h2>
-        <p class="small muted">A live interview with a virtual interviewer, built from your resume and the job description. Choose a 45 or 60 minute full interview or a quick six-question round. You get a rating, a results dashboard with charts, and your recordings.</p></div>
+        <p class="small muted">A live interview with Sam, a virtual interviewer, built from your resume and the job you want. Sam asks, listens, follows up on what you say, and raises the difficulty as you do well. Choose a 45 or 60 minute full interview or a quick six-question round. You get a rating, a results dashboard with charts, and your recordings.</p></div>
         <button class="btn" type="button" id="rnd-new">Start an interview</button></div>
       <div id="rnd-history" class="small muted" style="margin-top:.8rem">Loading rounds…</div>`;
     $("#rnd-new").addEventListener("click", () => setup());
@@ -214,21 +179,32 @@
         return;
       }
       $("#rnd-history").innerHTML = `<div class="table-wrap"><table class="tables"><thead><tr>
-          <th>When (UTC)</th><th>Company</th><th>Role</th><th>Type</th><th>Level</th><th>Score</th><th>Status</th><th></th></tr></thead><tbody>
+          <th>When (UTC)</th><th>Company</th><th>Role</th><th>Type</th><th>Start level</th><th>Score</th><th>Status</th><th></th></tr></thead><tbody>
           ${rounds.map((r) => `<tr><td>${esc(r.created_at)}</td><td>${esc(r.company)}</td><td>${esc(r.role)}</td>
             <td>${r.duration_minutes ? `${esc(r.duration_minutes)} min interview` : "Quick round"}</td>
-            <td>${esc(r.level)}</td><td>${r.total_score == null ? "–" : esc(r.total_score)}</td>
+            <td>${esc(LEVEL_NAMES[r.level] || r.level)}</td><td>${r.total_score == null ? "–" : esc(r.total_score)}</td>
             <td>${r.completed_at ? "Finished" : "In progress"}</td>
             <td><button class="btn ghost" type="button" data-open="${esc(r.id)}">${r.completed_at ? "Results" : "Continue"}</button></td></tr>`).join("")}
           </tbody></table></div>
-        <p class="small muted">Next suggested level: <strong>${esc(recommended_level)}</strong>. Recordings stay in this browser. Download any recording to keep it.</p>`;
+        <p class="small muted">Next suggested start level: <strong>${esc(LEVEL_NAMES[recommended_level] || recommended_level)}</strong>. Recordings stay in this browser. Download any recording to keep it.</p>`;
       host.querySelectorAll("[data-open]").forEach((button) => button.addEventListener("click", () => openRound(button.dataset.open)));
     } catch (error) {
       $("#rnd-history").textContent = error.message;
     }
   }
 
-  // ---------- setup questionnaire ----------
+  // ---------- set-up: filled from the resume audit, or from an uploaded resume ----------
+
+  function readAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+      reader.onerror = () => reject(new Error("The file could not be read."));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function words(text) { return String(text || "").trim() ? String(text).trim().split(/\s+/).length : 0; }
 
   function setup() {
     closeRoom();
@@ -240,13 +216,17 @@
           <label class="rnd-radio"><input type="radio" name="rnd-type" value="60"> <span>Full interview · 60 minutes</span></label>
           <label class="rnd-radio"><input type="radio" name="rnd-type" value="0"> <span>Quick round · 6 questions</span></label>
         </fieldset>
+        <div class="field" id="rnd-source-wrap" hidden><label for="rnd-source">Job and resume</label>
+          <select id="rnd-source"></select>
+          <p class="small muted" id="rnd-source-note"></p></div>
         <div class="grid grid-2">
           <div class="field"><label for="rnd-company">Company</label><input id="rnd-company" maxlength="120" required></div>
           <div class="field"><label for="rnd-role">Role</label><input id="rnd-role" maxlength="120" required></div>
         </div>
         <div class="grid grid-2">
-          <div class="field"><label for="rnd-level">Level</label>
-            <select id="rnd-level"><option value="easy">Easy: warm-up and fundamentals</option><option value="hard">Hard: design and trade-offs</option></select></div>
+          <div class="field"><label for="rnd-level">Start level</label>
+            <select id="rnd-level"><option value="easy">Easy: warm-up and fundamentals</option><option value="hard">Hard: design and trade-offs</option></select>
+            <p class="small muted">Sam moves up a level after strong answers, up to Expert, and eases off after weak ones.</p></div>
           <div class="field"><label for="rnd-confidence">How confident do you feel right now?</label>
             <select id="rnd-confidence"><option value="">Choose</option><option value="1">1: not at all</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5: very</option></select></div>
         </div>
@@ -254,14 +234,19 @@
           <input id="rnd-worry" maxlength="300" placeholder="For example: system design, or explaining a gap"></div>
         <div class="field"><label for="rnd-jd">Job description</label>
           <textarea id="rnd-jd" rows="7" maxlength="30000" required placeholder="Paste the full posting"></textarea></div>
-        <div class="field"><label for="rnd-resume">Resume text (optional)</label>
-          <textarea id="rnd-resume" rows="5" maxlength="60000" placeholder="Leave empty to use your latest resume audit"></textarea></div>
+        <div class="field"><span class="label-like" id="rnd-resume-label">Resume</span>
+          <div class="row rnd-upload">
+            <label class="btn ghost" for="rnd-file">Upload resume</label>
+            <input type="file" id="rnd-file" class="sr-only" accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain">
+            <span class="small muted" id="rnd-file-note">PDF, Word (.docx) or text, up to 3 MB. Or paste it below.</span>
+          </div>
+          <textarea id="rnd-resume" rows="5" maxlength="60000" aria-labelledby="rnd-resume-label" placeholder="Your resume text appears here. Leave it empty to use your latest resume audit."></textarea></div>
         <fieldset class="field"><legend>During the interview</legend>
-          <label class="rnd-radio"><input type="checkbox" id="rnd-voice"${p.voice ? " checked" : ""}> <span>The interviewer speaks out loud</span></label>
-          <label class="rnd-radio"><input type="checkbox" id="rnd-automic"${p.autoMic ? " checked" : ""}> <span>Turn on my microphone after each question</span></label>
+          <label class="rnd-radio"><input type="checkbox" id="rnd-voice"${p.voice ? " checked" : ""}> <span>Sam speaks out loud</span></label>
+          <label class="rnd-radio"><input type="checkbox" id="rnd-handsfree"${p.handsFree ? " checked" : ""}> <span>Answer by voice: Sam listens and moves on when you finish</span></label>
           <label class="rnd-radio"><input type="checkbox" id="rnd-show"> <span>Show my score after every answer</span></label>
         </fieldset>
-        <p class="small muted">Your camera and microphone record each answer. Recordings stay in this browser; you can watch and download them during and after the interview.</p>
+        <p class="small muted">Use Chrome or Edge with headphones for the best voice experience. Your camera and microphone record each answer. Recordings stay in this browser; you can watch and download them during and after the interview.</p>
         <p class="small muted" id="rnd-setup-note"></p>
         <div><button class="btn" type="submit" id="rnd-start">Start interview</button></div>
       </form>`;
@@ -277,6 +262,64 @@
         : value >= 4 ? "Confident? The interview starts hard. Change it if you want to ease in."
         : "";
     });
+
+    const fill = (src, note) => {
+      if (!src) return;
+      if (src.company) $("#rnd-company").value = src.company;
+      if (src.role) $("#rnd-role").value = src.role;
+      if (src.jd_text) $("#rnd-jd").value = src.jd_text;
+      if (src.resume_text) {
+        $("#rnd-resume").value = src.resume_text;
+        $("#rnd-file-note").textContent = `Using the resume from your audit (${words(src.resume_text)} words). Upload a different file to replace it.`;
+      }
+      $("#rnd-source-note").textContent = note || "";
+    };
+    api("GET", "/api/rounds/sources").then((sources) => {
+      if (!sources) return;
+      if (!sources.audits.length) {
+        if (sources.previous) {
+          fill(sources.previous, "");
+          $("#rnd-setup-note").textContent = "Filled in from your last interview. Change anything you like, or run a resume audit to tailor it.";
+          if (sources.previous.resume_text) $("#rnd-file-note").textContent = `Using the resume from your last interview (${words(sources.previous.resume_text)} words). Upload a different file to replace it.`;
+        }
+        return;
+      }
+      $("#rnd-source-wrap").hidden = false;
+      $("#rnd-source").innerHTML = sources.audits.map((a) =>
+        `<option value="${esc(a.id)}">${esc(a.company)} · ${esc(a.role)} · audited ${esc(String(a.created_at).slice(0, 10))}${a.has_jd ? "" : " (no job description)"}</option>`).join("")
+        + `<option value="">Another job: I'll enter it myself</option>`;
+      if (sources.latest) {
+        $("#rnd-source").value = sources.latest.id;
+        fill(sources.latest, "Filled in from your resume audit. Change anything you like.");
+      }
+    }).catch(() => { /* the form still works without it */ });
+    $("#rnd-source").addEventListener("change", async (event) => {
+      const id = event.target.value;
+      if (!id) {
+        ["#rnd-company", "#rnd-role", "#rnd-jd", "#rnd-resume"].forEach((s) => { $(s).value = ""; });
+        $("#rnd-source-note").textContent = "Enter the job and your resume below.";
+        $("#rnd-file-note").textContent = "PDF, Word (.docx) or text, up to 3 MB. Or paste it below.";
+        return;
+      }
+      try { fill(await api("GET", `/api/rounds/sources/${encodeURIComponent(id)}`), "Filled in from this resume audit."); }
+      catch (error) { toast(error.message, "error"); }
+    });
+    $("#rnd-file").addEventListener("change", async (event) => {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const note = $("#rnd-file-note");
+      if (file.size > MAX_UPLOAD) { note.textContent = "That file is larger than 3 MB."; return; }
+      note.textContent = `Reading ${file.name}…`;
+      try {
+        const extracted = await api("POST", "/api/resume/extract", { filename: file.name, file_base64: await readAsBase64(file) });
+        $("#rnd-resume").value = extracted.text;
+        note.textContent = `✓ ${file.name}: ${extracted.words} words read. Check the text below.`;
+      } catch (error) {
+        note.textContent = error.message;
+      }
+      event.target.value = "";
+    });
+
     $("#rnd-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const company = $("#rnd-company").value.trim();
@@ -285,7 +328,7 @@
       if (!company || !role || !jd) { toast("Enter the company, the role, and the job description.", "error"); return; }
       const duration = Number(host.querySelector("input[name=rnd-type]:checked").value) || null;
       const confidence = Number($("#rnd-confidence").value) || null;
-      savePrefs({ voice: $("#rnd-voice").checked, autoMic: $("#rnd-automic").checked });
+      savePrefs({ voice: $("#rnd-voice").checked, handsFree: $("#rnd-handsfree").checked });
       const button = $("#rnd-start");
       button.disabled = true;
       button.textContent = "Preparing your interview…";
@@ -294,6 +337,7 @@
           company, role, level: $("#rnd-level").value, jd_text: jd, duration,
           show_scores: $("#rnd-show").checked,
           resume_text: $("#rnd-resume").value.trim(),
+          audit_id: $("#rnd-source").value || undefined,
           questionnaire: { confidence, worry: $("#rnd-worry").value.trim() },
         });
         enterRoom(payload, "start");
@@ -316,7 +360,7 @@
   }
 
   function remainingSeconds() {
-    if (!current || !current.ends_at) return null;
+    if (!current || !current.ends_at || !room) return null;
     return (Date.parse(current.ends_at) - (Date.now() + room.skew)) / 1000;
   }
 
@@ -327,8 +371,9 @@
     room = {
       skew: payload.server_now ? Date.parse(payload.server_now) - Date.now() : 0,
       lastSection: how === "start" ? null : (payload.current || {}).section,
-      voice: p.voice, autoMic: p.autoMic, busy: false, warned: false, ending: false,
-      startedAt: Date.now(), questionStartedAt: Date.now(), answered: 0,
+      voice: p.voice, handsFree: p.handsFree, busy: false, warned: false, ending: false,
+      startedAt: Date.now(), questionStartedAt: Date.now(), answered: 0, phase: "speaking",
+      typed: false, prompts: 0, heardLevel: 0,
     };
     const full = payload.mode === "full";
     host.scrollIntoView({ block: "start" });
@@ -337,8 +382,9 @@
           <div><h2>${esc(payload.company)} · ${esc(payload.role)}</h2>
             <p class="small muted" id="room-where"></p></div>
           <div class="room-actions">
+            <span class="room-level" id="room-level" title="Question level"></span>
             <span class="room-clock" id="room-clock" aria-label="${full ? "Time remaining" : "Time elapsed"}">0:00</span>
-            <button class="btn ghost" type="button" id="room-voice" aria-pressed="${room.voice}">${room.voice ? "Mute interviewer" : "Unmute interviewer"}</button>
+            <button class="btn ghost" type="button" id="room-voice" aria-pressed="${room.voice}">${room.voice ? "Mute Sam" : "Unmute Sam"}</button>
             <button class="btn ghost" type="button" id="room-end">End interview</button>
             <button class="btn ghost" type="button" id="room-leave">Leave and continue later</button>
           </div>
@@ -351,7 +397,7 @@
         <div class="room-progress" id="room-progress" aria-label="Interview sections"></div>
         <div class="room-stage">
           <div class="room-tile room-interviewer" id="room-avatar"></div>
-          <div class="room-tile room-self">
+          <div class="room-tile room-self" id="room-self">
             <video id="room-preview" autoplay playsinline muted aria-label="Your camera"></video>
             <div class="room-self-tag"><span class="rec-dot" id="room-rec" hidden></span><span>You</span></div>
             <p class="small muted room-cam" id="room-cam">Starting camera and microphone…</p>
@@ -359,17 +405,21 @@
         </div>
         <section class="card strong room-question" aria-live="polite">
           <p class="small muted" id="room-qmeta"></p>
-          <p class="question" id="room-qtext">Your interviewer is getting ready…</p>
-          <div class="row"><button class="btn ghost" type="button" id="room-repeat">Repeat the question</button></div>
+          <p class="question" id="room-qtext">Sam is getting ready…</p>
         </section>
         <section class="room-answer">
+          <div class="room-listen" id="room-listen" data-phase="speaking">
+            <span class="listen-meter" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+            <span class="small" id="room-listen-text">Sam is speaking…</span>
+            <span class="listen-wrap" id="room-wrap" hidden><span class="listen-wrap-bar" id="room-wrap-bar"></span></span>
+          </div>
           <label class="sr-only" for="room-answer-text">Your answer</label>
-          <textarea id="room-answer-text" rows="7" maxlength="4000" placeholder="Speak or type your answer. Cover the context, what you did, and the result." disabled></textarea>
+          <textarea id="room-answer-text" rows="6" maxlength="4000" placeholder="Speak your answer, or type it here. Cover the context, what you did, and the result." disabled></textarea>
           <div class="row between">
-            <div class="row"><button class="btn ghost" type="button" id="room-mic">Speak answer</button>
-              <span class="small muted" id="room-mic-status"></span></div>
+            <div class="row"><button class="btn ghost" type="button" id="room-mic" hidden>Pause listening</button>
+              <button class="btn ghost" type="button" id="room-repeat">Repeat the question</button></div>
             <div class="row"><span class="small muted" id="room-count">0 / 4000</span>
-              <button class="btn" type="button" id="room-submit" disabled>Submit answer</button></div>
+              <button class="btn" type="button" id="room-submit" disabled>I'm done</button></div>
           </div>
         </section>
         <div id="room-feedback" aria-live="polite"></div>
@@ -384,31 +434,86 @@
       room.voice = !room.voice;
       savePrefs({ voice: room.voice });
       if (avatar) avatar.setVoice(room.voice);
-      $("#room-voice").textContent = room.voice ? "Mute interviewer" : "Unmute interviewer";
+      $("#room-voice").textContent = room.voice ? "Mute Sam" : "Unmute Sam";
       $("#room-voice").setAttribute("aria-pressed", String(room.voice));
     });
     $("#room-leave").addEventListener("click", () => { closeRoom(); home(); toast("Interview saved. Continue it from Interview rounds.", "success"); });
     $("#room-end").addEventListener("click", () => { $("#room-confirm").hidden = false; $("#room-confirm-yes").focus(); });
     $("#room-confirm-no").addEventListener("click", () => { $("#room-confirm").hidden = true; $("#room-end").focus(); });
     $("#room-confirm-yes").addEventListener("click", () => { $("#room-confirm").hidden = true; endInterview("button"); });
-    $("#room-repeat").addEventListener("click", () => {
-      if (current && current.current && avatar) avatar.speak(current.current.question, "listening");
+    $("#room-repeat").addEventListener("click", () => repeatQuestion(false));
+    const box = $("#room-answer-text");
+    box.addEventListener("input", () => {
+      // The candidate is typing: Sam stops deciding when the answer ends, and waits for "I'm done".
+      updateCount();
+      if (!room.typed && room.phase === "listening") {
+        room.typed = true;
+        if (listener) listener.setManual(true);
+        listenStatus("typing", "You're typing. Press “I'm done” or Ctrl+Enter when you've finished.");
+      }
     });
-    $("#room-answer-text").addEventListener("input", (event) => { $("#room-count").textContent = `${event.target.value.length} / 4000`; });
-    $("#room-answer-text").addEventListener("keydown", (event) => {
+    box.addEventListener("keydown", (event) => {
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") submitAnswer();
     });
     $("#room-mic").addEventListener("click", () => {
-      if (recognizer) { stopListening(); $("#room-mic").textContent = "Speak answer"; return; }
-      recognizer = startListening($("#room-answer-text"), (text) => { $("#room-mic-status").textContent = text; });
-      if (recognizer) $("#room-mic").textContent = "Stop microphone";
+      if (!listener || room.phase !== "listening") return;
+      if (room.micPaused) {
+        room.micPaused = false;
+        listener.resume();
+        listener.setManual(room.typed);
+        $("#room-mic").textContent = "Pause listening";
+        listenStatus("listening", "Listening again.");
+      } else {
+        room.micPaused = true;
+        listener.pause();
+        $("#room-mic").textContent = "Resume listening";
+        listenStatus("paused", "Listening is paused. Type, or resume when you're ready.");
+      }
     });
-    $("#room-submit").addEventListener("click", submitAnswer);
+    $("#room-submit").addEventListener("click", () => submitAnswer());
 
     startCapture($("#room-preview")).then((ok) => {
       if (!room) return;
       $("#room-cam").textContent = ok ? "" : "Camera or microphone is off. Allow access to record your answers. You can still type.";
       $("#room-cam").hidden = ok;
+      if (room.handsFree && window.SkillUpListener) {
+        listener = window.SkillUpListener.create(ok ? stream : null, {
+          onText: (text) => { if (!room || room.typed) return; box.value = text; updateCount(); },
+          onVoice: (talking, level) => {
+            if (!room) return;
+            $("#room-listen").classList.toggle("hearing", talking);
+            if (talking) $("#room-listen").style.setProperty("--level", String(Math.min(1, level * 14)));
+            if (avatar) avatar.hear(talking);
+          },
+          onCountdown: (fraction) => {
+            if (!room) return;
+            $("#room-wrap").hidden = fraction === null;
+            if (fraction !== null) {
+              $("#room-wrap-bar").style.width = `${Math.round(fraction * 100)}%`;
+              listenStatus("wrapping", "Sounds like you've finished. Keep talking to add more.");
+            } else if (room.phase === "listening" && !room.typed && !room.micPaused) {
+              listenStatus("listening", "Listening…");
+            }
+          },
+          onEnd: (text) => endOfAnswer(text),
+          onSilence: (ms) => silenceNudge(ms),
+          onStatus: (message) => {
+            if (!room) return;
+            listenStatus(room.phase, message);
+            $("#room-mic").hidden = !listener || !listener.canTranscribe;
+          },
+        });
+        if (!listener.canTranscribe) {
+          listenStatus(room.phase, "Speech-to-text needs Chrome or Edge. Type your answers and press “I'm done”.");
+        }
+        // Camera permission can take longer than Sam's first question: start listening now if the answer is open.
+        if (room.phase === "listening" && !room.typed) {
+          listener.begin(box.value);
+          if (!listener.canTranscribe) listener.setManual(true);
+          else listenStatus("listening", "Listening… take your time.");
+        }
+      }
+      $("#room-mic").hidden = !listener || !listener.canTranscribe;
     });
     timer = setInterval(updateClock, 1000);
     updateClock();
@@ -416,11 +521,24 @@
     const sections = payload.sections || [];
     const opening = how === "start"
       ? (full
-        ? `Hello, I'm Sam, and I'll be your interviewer today for the ${payload.role} role at ${payload.company}. We have about ${payload.duration_minutes} minutes, in ${sections.length} parts: ${sections.join(", ").toLowerCase()}. Take your time, think out loud, and answer as you would in a real interview. Let's begin.`
-        : `Hi, I'm Sam. This is a short practice round for ${payload.role} at ${payload.company}, with six questions. Let's begin.`)
-      : "Welcome back. Let's continue where we stopped.";
+        ? `Hi, I'm Sam. Thanks for making the time today. I'll be interviewing you for the ${payload.role} role at ${payload.company}. We have about ${payload.duration_minutes} minutes, in ${sections.length} parts: ${sections.join(", ").toLowerCase()}. Just talk to me as you would in a real interview, and take a moment to think whenever you need one. ${room.handsFree ? "When you've finished an answer, just pause, and I'll pick it up from there." : ""} Let's start.`
+        : `Hi, I'm Sam. This is a short practice round for ${payload.role} at ${payload.company}, with six questions. ${room.handsFree ? "Answer out loud, and pause when you've finished." : ""} Let's begin.`)
+      : "Welcome back. Let's pick up where we left off.";
     if (full && how !== "start" && remainingSeconds() !== null && remainingSeconds() <= 0) { endInterview("time"); return; }
-    say(opening).then(() => askCurrent());
+    if (avatar) avatar.smile(1600);
+    askCurrent(opening);
+  }
+
+  function updateCount() {
+    const box = $("#room-answer-text");
+    if (box) $("#room-count").textContent = `${box.value.length} / 4000`;
+  }
+
+  function listenStatus(phase, text) {
+    const el = $("#room-listen");
+    if (!el) return;
+    el.dataset.phase = phase;
+    $("#room-listen-text").textContent = text;
   }
 
   function say(text, after) {
@@ -449,58 +567,134 @@
     if (remaining <= 0 && !room.ending) endInterview("time");
   }
 
-  async function askCurrent() {
+  function showLevel(q, change) {
+    const el = $("#room-level");
+    if (!el || !q) return;
+    const index = LEVELS.indexOf(q.difficulty);
+    el.innerHTML = `<span class="level-dots" aria-hidden="true">${LEVELS.map((_, i) => `<i class="${i <= index ? "on" : ""}"></i>`).join("")}</span>
+      Level: ${esc(LEVEL_NAMES[q.difficulty] || q.difficulty)}${change === "up" ? " ▲" : change === "down" ? " ▼" : ""}`;
+    el.classList.toggle("up", change === "up");
+    el.setAttribute("aria-label", `Question level ${LEVEL_NAMES[q.difficulty] || q.difficulty}${change === "up" ? ", raised" : change === "down" ? ", lowered" : ""}`);
+  }
+
+  async function askCurrent(lead, change) {
     if (!room || !current) return;
     const q = current.current;
     if (!q) { finishAndShow(current); return; }
+    room.phase = "speaking";
+    room.typed = false;
+    room.prompts = 0;
+    room.micPaused = false;
+    if (listener) listener.pause();
     renderProgress();
+    showLevel(q, change);
     const where = current.mode === "full"
       ? `Part ${q.section_index + 1} of ${(current.sections || []).length}: ${q.section} · question ${q.idx + 1} of about ${q.total}`
       : `Question ${q.idx + 1} of ${q.total}`;
     $("#room-where").textContent = where;
-    $("#room-qmeta").textContent = `${q.section || q.kind} · ${q.difficulty}${q.kind === "followup" ? " · follow-up" : ""}`;
+    $("#room-qmeta").textContent = `${q.section || q.kind} · ${LEVEL_NAMES[q.difficulty] || q.difficulty}${q.kind === "followup" ? ` · follow-up${q.focus ? ` on “${q.focus}”` : ""}` : ""}`;
     $("#room-qtext").textContent = q.question;
-    $("#room-feedback").innerHTML = "";
     const answerBox = $("#room-answer-text");
     answerBox.value = "";
     answerBox.disabled = true;
-    $("#room-count").textContent = "0 / 4000";
+    updateCount();
     $("#room-submit").disabled = true;
-    let lead = "";
-    if (room.lastSection && q.section && q.section !== room.lastSection) lead = `Let's move on to ${q.section.toLowerCase()}. `;
+    $("#room-mic").textContent = "Pause listening";
+    listenStatus("speaking", "Sam is speaking…");
+    let transition = "";
+    if (room.lastSection && q.section && q.section !== room.lastSection) transition = `Let's move on to ${q.section.toLowerCase()}. `;
     room.lastSection = q.section;
-    const spoken = await say(lead + q.question, "listening");
+    const spoken = await say([lead, transition + q.question].filter(Boolean).join(" "), "listening");
     if (!room || current.current !== q) return;
     if (spoken === false && avatar) return;  // interrupted, for example by ending the interview
+    openAnswer();
+  }
+
+  function openAnswer() {
+    if (!room) return;
+    room.phase = "listening";
+    const answerBox = $("#room-answer-text");
     answerBox.disabled = false;
     $("#room-submit").disabled = false;
-    answerBox.focus({ preventScroll: true });
     room.questionStartedAt = Date.now();
     startRecording();
     $("#room-rec").hidden = !recorder;
-    if (room.autoMic && !recognizer) {
-      recognizer = startListening(answerBox, (text) => { if ($("#room-mic-status")) $("#room-mic-status").textContent = text; });
-      if (recognizer) $("#room-mic").textContent = "Stop microphone";
+    if (avatar) avatar.setState("listening");
+    if (listener && !room.micPaused) {
+      listener.begin(answerBox.value);
+      listenStatus("listening", listener.canTranscribe ? "Listening… take your time." : "Type your answer and press “I'm done”.");
+      if (!listener.canTranscribe) listener.setManual(true);
+    } else {
+      answerBox.focus({ preventScroll: true });
+      listenStatus("typing", "Type your answer, then press “I'm done” or Ctrl+Enter.");
     }
   }
 
-  async function submitAnswer() {
-    if (!room || room.busy || !current || !current.current) return;
-    const answer = $("#room-answer-text").value;
-    if (!answer.trim()) { toast("Speak or type an answer first.", "error"); return; }
+  // Quiet for a long time before answering: Sam checks in, once gently and once with an offer to repeat.
+  async function silenceNudge(ms) {
+    if (!room || room.phase !== "listening" || room.typed || room.busy || room.micPaused) return;
+    if (!listener || !listener.canTranscribe) return;
+    const text = room.prompts === 0 && ms > 30000 ? "Take your time. It's fine to think out loud."
+      : room.prompts === 1 && ms > 80000 ? "Would you like me to repeat the question? Just say “repeat the question”, or start whenever you're ready."
+      : "";
+    if (!text) return;
+    room.prompts += 1;
+    room.phase = "speaking";
+    listener.pause();
+    const spoken = await say(text, "listening");
+    if (!room || (spoken === false && avatar) || room.phase !== "speaking") return;
+    room.phase = "listening";
+    listener.begin($("#room-answer-text").value);
+  }
+
+  async function repeatQuestion(spokenRequest, clarify) {
+    if (!room || !current || !current.current || room.busy) return;
+    const answerOpen = !$("#room-answer-text").disabled;
+    room.phase = "speaking";
+    if (listener) listener.pause();
+    listenStatus("speaking", "Sam is speaking…");
+    const intro = clarify ? "Sure, let me say it another way. Here's what I'm asking:" : spokenRequest ? "Of course." : "";
+    const spoken = await say([intro, current.current.question].filter(Boolean).join(" "), "listening");
+    if (!room || (spoken === false && avatar)) return;
+    if (spokenRequest) $("#room-answer-text").value = "";
+    // Asked again before the answer had opened (Sam was still talking): open it now.
+    if (!answerOpen) { openAnswer(); return; }
+    room.phase = "listening";
+    if (listener && !room.micPaused) {
+      listener.begin($("#room-answer-text").value);
+      listener.setManual(room.typed || !listener.canTranscribe);
+      listenStatus("listening", "Listening… take your time.");
+    }
+  }
+
+  // The listener decided the candidate has finished speaking.
+  function endOfAnswer(text) {
+    if (!room || room.phase !== "listening" || room.busy) return;
+    const ask = window.SkillUpListener.intent(text);
+    if (ask === "repeat" || ask === "clarify") { repeatQuestion(true, ask === "clarify"); return; }
+    if (!room.typed) $("#room-answer-text").value = text;
+    submitAnswer("voice");
+  }
+
+  async function submitAnswer(how) {
+    if (!room || room.busy || !current || !current.current || room.phase !== "listening") return;
+    const answer = $("#room-answer-text").value.trim();
+    if (!answer) { toast("Speak or type an answer first.", "error"); return; }
     room.busy = true;
+    room.phase = "processing";
     const button = $("#room-submit");
     button.disabled = true;
-    button.textContent = "Sending…";
+    $("#room-answer-text").disabled = true;
     const q = current.current;
-    stopListening();
-    $("#room-mic").textContent = "Speak answer";
-    if (avatar) avatar.setState("thinking");
+    if (listener) listener.pause();
+    listenStatus("processing", "Sam is thinking about your answer…");
+    if (avatar) { avatar.setState("thinking"); if (how === "voice") avatar.nod(0.7); }
     try {
       const blob = await stopRecording();
       $("#room-rec").hidden = true;
       const seconds = Math.min(7200, Math.round((Date.now() - room.questionStartedAt) / 1000));
       const payload = await api("POST", `/api/rounds/${encodeURIComponent(current.id)}/answer`, { answer, seconds });
+      if (!room) return;
       room.answered += 1;
       if (blob) {
         saveRecording(`${current.id}:${q.idx}`, blob)
@@ -508,14 +702,18 @@
           .catch(() => toast("Recording could not be saved in this browser.", "error"));
       }
       room.busy = false;
-      button.textContent = "Submit answer";
       afterAnswer(payload);
     } catch (error) {
       toast(error.message, "error");
+      if (!room) return;
       room.busy = false;
+      room.phase = "listening";
       button.disabled = false;
-      button.textContent = "Submit answer";
+      $("#room-answer-text").disabled = false;
       if (avatar) avatar.setState("listening");
+      // Don't send again by itself: the candidate decides when to retry.
+      if (listener && !room.micPaused) { listener.reopen(); listener.setManual(true); listener.resume(); }
+      listenStatus("typing", "That didn't send. Press “I'm done” to try again.");
     }
   }
 
@@ -535,29 +733,21 @@
 
   async function afterAnswer(payload) {
     const finished = payload.finished === true;
-    if (current.show_scores && payload.last) {
-      const last = payload.last;
-      $("#room-feedback").innerHTML = `<section class="card" aria-label="Score for this answer">
-          <div class="row between"><h3>Score: ${esc(last.score)} / 100</h3><span class="tag">${esc(last.feedback.category)}</span></div>
+    const last = payload.last || {};
+    if (current.show_scores && last.feedback) {
+      $("#room-feedback").innerHTML = `<section class="card room-score" aria-label="Score for your last answer">
+          <div class="row between"><h3>Last answer: ${esc(last.score)} / 100</h3><span class="tag">${esc(last.feedback.category)}</span></div>
           <p class="small"><strong>Strength:</strong> ${esc(last.feedback.strength_note)}</p>
           <p class="small"><strong>Next time:</strong> ${esc(last.feedback.improvement_area)}</p>
-          <div class="row" style="margin-top:.6rem"><button class="btn" type="button" id="room-next">${finished ? "See my results" : "Next question"}</button></div>
         </section>`;
-      if (avatar) avatar.setState("idle");
-      $("#room-next").addEventListener("click", () => {
-        if (finished) { finishAndShow(payload); return; }
-        current = payload;
-        askCurrent();
-      });
-      return;
     }
-    if (finished) { finishAndShow(payload); return; }
+    const ack = last.ack || "Thank you.";
+    if (finished) { finishAndShow(payload, ack); return; }
     current = payload;
-    let ack = ACKS[room.answered % ACKS.length];
+    let lead = ack;
     const remaining = remainingSeconds();
-    if (remaining !== null && remaining <= 300 && !room.fiveSaid) { room.fiveSaid = true; ack += " We have about five minutes left."; }
-    await say(ack, "thinking");
-    askCurrent();
+    if (remaining !== null && remaining <= 300 && !room.fiveSaid) { room.fiveSaid = true; lead += " We have about five minutes left."; }
+    askCurrent(lead, last.level_change);
   }
 
   async function endInterview(reason) {
@@ -565,9 +755,10 @@
     room.ending = true;
     const typed = $("#room-answer-text") ? $("#room-answer-text").value.trim() : "";
     if (avatar) avatar.stop();
+    if (listener) listener.pause();
     try {
       let payload = null;
-      if (typed && current && current.current) {
+      if (typed && current && current.current && room.phase === "listening") {
         const blob = await stopRecording();
         const q = current.current;
         payload = await api("POST", `/api/rounds/${encodeURIComponent(current.id)}/answer`,
@@ -577,8 +768,8 @@
       if (!payload || !payload.finished) {
         payload = await api("POST", `/api/rounds/${encodeURIComponent(current.id)}/finish`, {});
       }
-      if (reason === "time") await say("We're out of time. Thank you, that's the end of the interview.");
-      finishAndShow(payload, true);
+      if (reason === "time") await say("We're out of time, so let's stop there. Thank you, that's the end of the interview.");
+      finishAndShow(payload, null, true);
     } catch (error) {
       toast(error.message, "error");
       if (room) room.ending = false;
@@ -586,10 +777,12 @@
     }
   }
 
-  async function finishAndShow(payload, alreadySaid) {
+  async function finishAndShow(payload, ack, alreadySaid) {
     if (room && !alreadySaid) {
       room.ending = true;
-      await say("That brings us to the end of the interview. Thank you for your time. Your results and recordings are ready.");
+      if (listener) listener.pause();
+      listenStatus("speaking", "Sam is wrapping up…");
+      await say(`${ack ? ack + " " : ""}That brings us to the end of the interview. Thank you for your time today. Your results and recordings are ready.`);
     }
     closeRoom();
     renderResults(payload);
@@ -738,6 +931,29 @@
       <text x="${L + pw}" y="${H - 8}" text-anchor="end" class="viz-tick">${esc(lastP.created_at.slice(0, 10))}</text></svg>`;
   }
 
+  // The level of each question through the interview: a step line, because the level changes one step at a time.
+  function levelChart(items, W) {
+    if (items.length < 2) return `<p class="small muted">Answer more questions to see how the level moved.</p>`;
+    const H = 190, L = 66, R = 18, T = 16, B = 26;
+    const pw = Math.max(60, W - L - R), ph = H - T - B;
+    const x = (i) => L + (pw * i) / (items.length - 1);
+    const y = (lv) => T + ph - (lv / (LEVELS.length - 1)) * ph;
+    const grid = LEVELS.map((name, i) => `<line x1="${L}" x2="${L + pw}" y1="${y(i)}" y2="${y(i)}" class="viz-grid"/>
+      <text x="${L - 8}" y="${y(i) + 4}" text-anchor="end" class="viz-tick">${LEVEL_NAMES[name]}</text>`).join("");
+    let path = `M${x(0).toFixed(1)} ${y(items[0].level).toFixed(1)}`;
+    for (let i = 1; i < items.length; i++) path += ` H${x(i).toFixed(1)} V${y(items[i].level).toFixed(1)}`;
+    const top = Math.max(...items.map((i) => i.level));
+    const topAt = items.findIndex((i) => i.level === top);
+    const every = Math.max(1, Math.ceil(items.length / Math.max(1, Math.floor(pw / 34))));
+    const dots = items.map((item, i) => `<g ${tipAttrs(`${LEVEL_NAMES[LEVELS[item.level]]} · score ${item.score}`, item.tip)}>
+        <circle cx="${x(i).toFixed(1)}" cy="${y(item.level).toFixed(1)}" r="12" fill="transparent"/>
+        <circle cx="${x(i).toFixed(1)}" cy="${y(item.level).toFixed(1)}" r="4" fill="${MARK}" stroke="#0a1222" stroke-width="2"/>
+        ${i % every === 0 ? `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="viz-tick">${esc(item.short)}</text>` : ""}</g>`).join("");
+    const label = `<text x="${x(topAt).toFixed(1)}" y="${(y(top) - 10).toFixed(1)}" text-anchor="${topAt > items.length / 2 ? "end" : "start"}" class="viz-label">Highest: ${esc(LEVEL_NAMES[LEVELS[top]])}</text>`;
+    return `<svg class="viz" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Question level through the interview">${grid}
+      <path d="${path}" fill="none" stroke="${MARK}" stroke-width="2" stroke-linejoin="round"/>${dots}${label}</svg>`;
+  }
+
   let chartObserver = null;
   function drawCharts(scope, charts) {
     const draw = (el) => {
@@ -832,6 +1048,12 @@
       value: Math.round(t.feedback.seconds / 6) / 10, display: `${clock(t.feedback.seconds)}`,
       short: `Q${t.idx + 1}`, tip: `Q${t.idx + 1} · time spent answering`,
     }));
+    const levelItems = answered.filter((t) => LEVELS.includes(t.difficulty)).map((t) => ({
+      level: LEVELS.indexOf(t.difficulty), score: t.score, short: `Q${t.idx + 1}`,
+      tip: `Q${t.idx + 1} · ${t.section || t.kind}${t.kind === "followup" ? " (follow-up)" : ""}`,
+    }));
+    const reached = summary.level_reached || (levelItems.length
+      ? LEVELS[Math.max(...levelItems.map((i) => i.level))] : null);
     const axisScores = summary.axis_scores || {};
     const elapsed = summary.elapsed_minutes;
     const areas = (summary.improvement_areas || []).map((a) => `
@@ -847,7 +1069,7 @@
       || `<span class="muted small">You covered every requirement in the job description.</span>`;
     const turnRows = (round.turns || []).filter((t) => t.answer !== null).map((t) => `
       <details class="rnd-turn" data-key="${esc(round.id)}:${esc(t.idx)}" data-idx="${esc(t.idx)}">
-        <summary>Q${esc(t.idx + 1)} · ${esc(t.section || t.kind)}${t.kind === "followup" ? " · follow-up" : ""} · score ${esc(t.score)}${t.feedback && typeof t.feedback.seconds === "number" ? ` · ${esc(clock(t.feedback.seconds))}` : ""}</summary>
+        <summary>Q${esc(t.idx + 1)} · ${esc(t.section || t.kind)}${t.kind === "followup" ? ` · follow-up${t.focus ? ` on “${esc(t.focus)}”` : ""}` : ""} · ${esc(LEVEL_NAMES[t.difficulty] || t.difficulty)} · score ${esc(t.score)}${t.feedback && typeof t.feedback.seconds === "number" ? ` · ${esc(clock(t.feedback.seconds))}` : ""}</summary>
         <p class="small"><strong>Question:</strong> ${esc(t.question)}</p>
         <p class="small"><strong>Your answer:</strong> ${esc(t.answer || "")}</p>
         <p class="small"><strong>Feedback:</strong> ${esc(t.feedback ? t.feedback.strength_note : "")} ${esc(t.feedback ? t.feedback.improvement_area : "")}</p>
@@ -858,8 +1080,8 @@
         <div class="rnd-player"></div>
       </details>`).join("");
     const table = `<details class="viz-table"><summary class="small">Show scores as a table</summary>
-      <div class="table-wrap"><table class="tables"><thead><tr><th>Question</th><th>Part</th><th>Score</th><th>Time</th></tr></thead><tbody>
-      ${answered.map((t) => `<tr><td>Q${esc(t.idx + 1)}${t.kind === "followup" ? " (follow-up)" : ""}</td><td>${esc(t.section || t.kind)}</td><td>${esc(t.score)}</td>
+      <div class="table-wrap"><table class="tables"><thead><tr><th>Question</th><th>Part</th><th>Level</th><th>Score</th><th>Time</th></tr></thead><tbody>
+      ${answered.map((t) => `<tr><td>Q${esc(t.idx + 1)}${t.kind === "followup" ? " (follow-up)" : ""}</td><td>${esc(t.section || t.kind)}</td><td>${esc(LEVEL_NAMES[t.difficulty] || t.difficulty)}</td><td>${esc(t.score)}</td>
         <td>${t.feedback && typeof t.feedback.seconds === "number" ? esc(clock(t.feedback.seconds)) : "–"}</td></tr>`).join("")}
       </tbody></table></div></details>`;
     const feedbackForm = round.completed_at ? `
@@ -882,7 +1104,7 @@
       </section>` : "";
 
     host.innerHTML = `<div class="row between"><div><h2>${esc(round.company)} · ${esc(round.role)}</h2>
-        <p class="small muted">${full ? `${esc(round.duration_minutes)}-minute interview` : "Quick round"} · ${esc(round.level)} level · ${esc(answered.length)} answers${elapsed != null ? ` · ${esc(elapsed)} minutes` : ""}${round.completed_at ? "" : " · in progress"}</p></div>
+        <p class="small muted">${full ? `${esc(round.duration_minutes)}-minute interview` : "Quick round"} · started at ${esc(LEVEL_NAMES[round.level] || round.level)} · ${esc(answered.length)} answers${elapsed != null ? ` · ${esc(elapsed)} minutes` : ""}${round.completed_at ? "" : " · in progress"}</p></div>
         <div class="row"><button class="btn ghost" type="button" id="rnd-home">Back to interviews</button>
         ${round.completed_at ? `<button class="btn" type="button" id="rnd-again">Start the next interview</button>` : ""}</div></div>
 
@@ -892,6 +1114,7 @@
           <p class="small muted">Overall score</p>
           <p>${stars(rating)}</p>
           <p><span class="pill">${esc(recommendation)}</span> <span class="small">${esc(summary.band || "Finish the interview to see your score.")}</span></p>
+          ${reached ? `<p class="small">Highest question level reached: <strong>${esc(LEVEL_NAMES[reached] || reached)}</strong>${summary.followups ? ` · ${esc(summary.followups)} follow-up question${summary.followups === 1 ? "" : "s"} on what you said` : ""}</p>` : ""}
           ${strengths ? `<div class="chips"><span class="small muted">Strengths:</span> ${strengths}</div>` : ""}
         </div>
       </section>
@@ -899,6 +1122,8 @@
       <div class="grid grid-2 dash-grid">
         <section class="card"><h3>Skills</h3><div data-chart="skills"></div></section>
         <section class="card"><h3>Score by question</h3><div data-chart="questions"></div>${table}</section>
+        <section class="card"><h3>Question level through the interview</h3><div data-chart="levels"></div>
+          <p class="small muted viz-note">Strong answers move the next question up a level; weak ones move it down.</p></section>
         <section class="card"><h3>Score by part of the interview</h3>${barList(sectionRows)}</section>
         <section class="card"><h3>How your answers were built</h3>${barList(qualityRows, { pass: null })}
           <p class="small muted viz-note">Share of the most each part of the rubric can earn, averaged over your answers.</p></section>
@@ -924,6 +1149,7 @@
 
     const charts = {
       skills: (w) => skillsChart(axisScores, w),
+      levels: (w) => levelChart(levelItems, w),
       questions: (w) => columnChart(perQuestion, { pass: PASS, label: "Score for each question" }, w),
       time: (w) => columnChart(timeItems, { max: Math.max(...timeItems.map((i) => i.value), 1), label: "Minutes spent on each answer" }, w),
       trend: null,

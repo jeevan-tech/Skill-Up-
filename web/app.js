@@ -651,9 +651,20 @@
     loadAuditHistory().catch((error) => toast(error.message, "error"));
   }
 
+  const DRILL_LEVELS = ["easy", "medium", "hard", "expert"];
+  const DRILL_LEVEL_NAMES = { easy: "Easy", medium: "Medium", hard: "Hard", expert: "Expert", standard: "Standard" };
+
+  function levelDots(level) {
+    const index = DRILL_LEVELS.indexOf(level);
+    return `<span class="level-dots" aria-hidden="true">${DRILL_LEVELS.map((_, i) => `<i class="${i <= index ? "on" : ""}"></i>`).join("")}</span>`;
+  }
+
   function renderQuestion(q) {
+    const d = q.drill;
     return `
-      <div class="row between"><span class="tag cyan">${esc(q.axis_label)}</span><span class="tag">${esc(q.difficulty)} · ${esc(q.track_label)}</span></div>
+      <div class="row between"><span class="tag cyan">${esc(d ? d.kind_label : q.axis_label)}</span>
+        <span class="tag">${d ? levelDots(q.difficulty) + " " : ""}${esc(DRILL_LEVEL_NAMES[q.difficulty] || q.difficulty)} · ${esc(q.track_label)}</span></div>
+      ${d ? `<p class="small muted" style="margin-top:.6rem">Drill on <strong>${esc(d.title || d.topic)}</strong> · ${esc(d.reason_text)}</p>` : ""}
       <p class="question" style="margin-top:.85rem">${esc(q.text)}</p>
       ${q.focus_keyword ? `<p class="small muted">Tailored to a gap in your JD audit: <span class="tag improve">${esc(q.focus_keyword)}</span></p>` : ""}
       <form id="ans-form" class="stack" style="margin-top:.6rem">
@@ -683,11 +694,23 @@
       <h3 style="margin-top:1rem">Strength</h3><p>${esc(result.strength_note)}</p>
       <h3>Improve next</h3><p>${esc(result.improvement_area)}</p>
       <div class="breakdown">${bars}</div>
-      <div class="row" style="margin-top:1rem"><button class="btn" type="button" id="next-after">Next question</button></div>`;
+      <div class="row" style="margin-top:1rem"><button class="btn" type="button" id="next-after">${q && q.drill ? "Next drill" : "Next question"}</button></div>`;
   }
 
   async function loadNextQuestion(axis) {
-    const q = await api("POST", "/api/interview/next", axis ? { axis } : {});
+    showQuestion(await api("POST", "/api/interview/next", axis ? { axis } : {}));
+  }
+
+  async function loadDrill(topic) {
+    showQuestion(await api("POST", "/api/drills/next", topic ? { topic } : {}));
+  }
+
+  function nextPractice() {
+    const load = session.drills ? loadDrill(null) : loadNextQuestion(($("#st-axis") || {}).value || null);
+    return load.catch((error) => toast(error.message, "error"));
+  }
+
+  function showQuestion(q) {
     session.question = q;
     $("#q-card").innerHTML = renderQuestion(q);
     $("#score-card").innerHTML = `<h2>Live scorecard</h2><div class="empty">Submit your answer to see the score, strengths, and the exact improvement tip.</div>`;
@@ -721,7 +744,8 @@
       scoreCard.focus();
       const orb = $("#q-card");
       orb.classList.toggle("flash", result.score < 60);
-      $("#next-after").addEventListener("click", () => loadNextQuestion($("#st-axis").value || null).catch((e) => toast(e.message, "error")));
+      $("#next-after").addEventListener("click", nextPractice);
+      if (session.question.drill) refreshDrills();
       toast(`Scored ${result.score}/100 on ${result.category}.`, result.score >= 60 ? "success" : "info");
     } catch (error) {
       toast(error.message, "error");
@@ -743,31 +767,33 @@
       <h3 style="margin-top:.8rem">Query plan</h3><pre class="plan">${esc(r.plan.join("\n") || "(no plan)")}</pre>`;
   }
 
-  async function viewStudio(view, alive) {
-    const [profile, challenges] = await Promise.all([
-      api("GET", "/api/profile"), api("GET", "/api/sql/challenges"),
-    ]);
-    if (!alive()) return;
-    session.profile = profile;
-    setReadiness(profile.readiness_index);
-    const axisOptions = [["", "All skill axes"]].concat(AXES.map((a) => [a, AXIS_SHORT[a]]));
-    const preselect = session.drillAxis && AXES.includes(session.drillAxis) ? session.drillAxis : "";
-    session.drillAxis = null;
-    view.innerHTML = `
-      <section class="card strong" id="rounds-host" style="margin-bottom:1rem" aria-label="Interview rounds"></section>
-      <div class="page-head"><div><h1>Round 2 · Interview Studio</h1>
-        <p class="muted">${esc(profile.track_label)} · questions never repeat for your account and adapt to your scores.</p></div>
-        <div class="row"><label class="sr-only" for="st-axis">Skill axis</label>
-          <select id="st-axis" style="width:auto">${options(axisOptions, preselect)}</select>
-          <button class="btn" type="button" id="st-next">Next question</button></div></div>
-      <div class="grid grid-2">
-        <section class="card strong" id="q-card" aria-live="polite">
-          <div class="empty">Press “Next question” to start. Target company: ${esc(profile.target_company || "set it on the Profile page")}.</div></section>
-        <section class="card" id="score-card"><h2>Live scorecard</h2>
-          <div class="empty">Your score, strengths, and the exact improvement tip appear here after each answer.</div></section>
-      </div>
-      <section class="card" id="sql-card" style="margin-top:1rem">
-        <h2>SQL Lab · read-only sandbox</h2>
+  function renderDrillPlan(plan) {
+    if (!plan.targets.length) return "";
+    return `<div class="drill-list">${plan.targets.map((t) => `
+        <button type="button" class="drill" data-topic="${esc(t.topic)}">
+          <span class="drill-top"><strong>${esc(t.title || t.topic)}</strong><span class="small muted">${esc(t.kind_label)}</span></span>
+          <span class="small drill-level">${levelDots(t.level)} ${esc(DRILL_LEVEL_NAMES[t.level] || t.level)}${t.last_score == null ? "" : ` · last ${esc(t.last_score)}/100`}</span>
+          <span class="small muted">${esc(t.reason_text)}</span>
+        </button>`).join("")}</div>`;
+  }
+
+  function bindDrillPlan() {
+    document.querySelectorAll("#drill-plan [data-topic]").forEach((button) => button.addEventListener("click", () => {
+      loadDrill(button.dataset.topic).catch((error) => toast(error.message, "error"));
+      $("#q-card").scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }));
+  }
+
+  async function refreshDrills() {
+    try {
+      const plan = await api("GET", "/api/drills");
+      const host = $("#drill-plan-list");
+      if (host) { host.innerHTML = renderDrillPlan(plan); bindDrillPlan(); }
+    } catch (error) { /* the list stays as it was */ }
+  }
+
+  function sqlLabHtml(challenges) {
+    return `<h2>SQL Lab · read-only sandbox</h2>
         <p class="small muted">Runs on a fresh seeded copy of users, orders, and ledger_entries. Only SELECT or WITH statements are allowed.</p>
         <div class="grid grid-2">
           <div class="field"><label for="sql-challenge">Challenge</label>
@@ -778,14 +804,56 @@
           <textarea id="sql-query" class="code" spellcheck="false" placeholder="SELECT ..."></textarea></div>
         <div class="row between" style="margin-top:.6rem"><span class="small muted">Filter on indexed columns to earn the index bonus.</span>
           <button class="btn" type="button" id="sql-run">Run and grade</button></div>
-        <div id="sql-result" aria-live="polite" style="margin-top:.8rem"></div>
-      </section>`;
+        <div id="sql-result" aria-live="polite" style="margin-top:.8rem"></div>`;
+  }
+
+  async function viewStudio(view, alive) {
+    const [profile, challenges, plan] = await Promise.all([
+      api("GET", "/api/profile"), api("GET", "/api/sql/challenges"),
+      api("GET", "/api/drills").catch(() => ({ targets: [], source: null, sql: true })),
+    ]);
+    if (!alive()) return;
+    session.profile = profile;
+    session.drills = plan.targets.length > 0;
+    setReadiness(profile.readiness_index);
+    const axisOptions = [["", "All skill axes"]].concat(AXES.map((a) => [a, AXIS_SHORT[a]]));
+    const preselect = session.drillAxis && AXES.includes(session.drillAxis) ? session.drillAxis : "";
+    session.drillAxis = null;
+    const src = plan.source || {};
+    const job = [src.role, src.company].filter(Boolean).join(" at ");
+    const head = session.drills
+      ? `<div class="page-head"><div><h1>Round 2 · Interview Studio</h1>
+          <p class="muted">Practice drills for <strong>${esc(job || "your target job")}</strong>, built from your resume audit${src.last_interview ? " and your last interview" : ""}. Each drill gets harder as you get it right.</p></div>
+          <div class="row"><button class="btn" type="button" id="st-next">Next drill</button></div></div>
+        <section class="card" id="drill-plan" style="margin-bottom:1rem" aria-label="Your drills">
+          <div class="row between"><h2>Your drills</h2><span class="small muted">Pick one, or press “Next drill” for the most useful one.</span></div>
+          <div id="drill-plan-list">${renderDrillPlan(plan)}</div></section>`
+      : `<div class="page-head"><div><h1>Round 2 · Interview Studio</h1>
+          <p class="muted">${esc(profile.track_label)} · questions never repeat for your account and adapt to your scores.
+            <a href="#/resume">Run a resume audit</a> with the job description to get drills built for that job.</p></div>
+          <div class="row"><label class="sr-only" for="st-axis">Skill axis</label>
+            <select id="st-axis" style="width:auto">${options(axisOptions, preselect)}</select>
+            <button class="btn" type="button" id="st-next">Next question</button></div></div>`;
+    const sql = plan.sql
+      ? `<section class="card" id="sql-card" style="margin-top:1rem">${sqlLabHtml(challenges)}</section>`
+      : `<details class="card more-practice" id="sql-card" style="margin-top:1rem"><summary>More practice: SQL Lab</summary>${sqlLabHtml(challenges)}</details>`;
+    view.innerHTML = `
+      <section class="card strong" id="rounds-host" style="margin-bottom:1rem" aria-label="Interview rounds"></section>
+      ${head}
+      <div class="grid grid-2">
+        <section class="card strong" id="q-card" aria-live="polite">
+          <div class="empty">${session.drills ? "Press “Next drill” or pick a drill above to start." : `Press “Next question” to start. Target company: ${esc(profile.target_company || "set it on the Profile page")}.`}</div></section>
+        <section class="card" id="score-card"><h2>Live scorecard</h2>
+          <div class="empty">Your score, strengths, and the exact improvement tip appear here after each answer.</div></section>
+      </div>
+      ${sql}`;
 
     if (window.SkillUpRounds) {
       window.SkillUpRounds.mount($("#rounds-host"), {
         api: api, esc: esc, toast: toast,
       });
     }
+    bindDrillPlan();
 
     const sqlSelect = $("#sql-challenge");
     const syncPrompt = () => {
@@ -806,8 +874,7 @@
         button.disabled = false;
       }
     });
-    $("#st-next").addEventListener("click", () => loadNextQuestion($("#st-axis").value || null)
-      .catch((error) => toast(error.message, "error")));
+    $("#st-next").addEventListener("click", nextPractice);
   }
 
   async function viewBoard(view, alive) {

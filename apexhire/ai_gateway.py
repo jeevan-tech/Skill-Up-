@@ -15,6 +15,7 @@ import urllib.request
 
 log = logging.getLogger("apexhire.ai")
 TIMEOUT_SECONDS = 20
+LIVE_TIMEOUT_SECONDS = 10  # a candidate is waiting in a live interview: give up sooner and use the fallback
 MAX_FIELD_CHARS = 400
 
 
@@ -34,23 +35,23 @@ def status() -> dict:
     return {"provider": current, "configured": configured}
 
 
-def _post_json(url: str, payload: dict, headers: dict | None = None) -> dict:
+def _post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = TIMEOUT_SECONDS) -> dict:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, method="POST")
     request.add_header("Content-Type", "application/json")
     for key, value in (headers or {}).items():
         request.add_header(key, value)
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:  # noqa: S310 - configured endpoint
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - configured endpoint
         return json.loads(response.read().decode("utf-8"))
 
 
-def _call_model(prompt: str) -> str | None:
+def _call_model(prompt: str, timeout: float = TIMEOUT_SECONDS) -> str | None:
     current = provider()
     if current == "ollama":
         base = os.environ.get("OLLAMA_URL", "http://localhost:11434").rstrip("/")
         model = os.environ.get("OLLAMA_MODEL", "llama3.1:8b")
         body = _post_json(f"{base}/api/generate",
-                          {"model": model, "prompt": prompt, "format": "json", "stream": False})
+                          {"model": model, "prompt": prompt, "format": "json", "stream": False}, timeout=timeout)
         return body.get("response")
     if current == "gemini":
         key = os.environ.get("GEMINI_API_KEY", "")
@@ -58,11 +59,14 @@ def _call_model(prompt: str) -> str | None:
             return None
         model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        config = {"responseMimeType": "application/json"}
+        if "2.5-flash" in model:
+            config["thinkingConfig"] = {"thinkingBudget": 0}  # short structured replies; thinking only adds delay
         body = _post_json(
             url,
-            {"contents": [{"parts": [{"text": prompt}]}],
-             "generationConfig": {"responseMimeType": "application/json"}},
+            {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": config},
             headers={"x-goog-api-key": key},
+            timeout=timeout,
         )
         return body["candidates"][0]["content"]["parts"][0]["text"]
     return None
@@ -126,7 +130,7 @@ def enrich_feedback(question: str, answer: str, deterministic: dict) -> dict | N
         f"Deterministic improvement: {deterministic['improvement_area']}"
     )
     try:
-        raw = _call_model(prompt)
+        raw = _call_model(prompt, timeout=LIVE_TIMEOUT_SECONDS)
         parsed = json.loads(raw) if raw else None
     except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError) as exc:
         log.warning("AI feedback unavailable: %s", exc)
@@ -145,7 +149,7 @@ def generate_question(prompt: str) -> str | None:
     if provider() == "none" or (provider() == "gemini" and not os.environ.get("GEMINI_API_KEY")):
         return None
     try:
-        raw = _call_model(prompt)
+        raw = _call_model(prompt, timeout=LIVE_TIMEOUT_SECONDS)
         parsed = json.loads(raw) if raw else None
     except (OSError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
         log.warning("AI interview question unavailable: %s", exc)

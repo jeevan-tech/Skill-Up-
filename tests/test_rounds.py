@@ -82,18 +82,38 @@ def test_no_question_repeats_across_rounds(user):
     assert len(normalized) == len(set(normalized))
 
 
-def test_strong_answer_raises_the_next_technical_question_and_weak_lowers_it(user):
+def test_a_strong_answer_moves_the_next_question_up_one_level_and_a_weak_one_down(user):
     db, token, _ = user
     status, body = _create(db, token, level="easy")
     status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=token)
     assert status == 200
-    assert body["current"]["difficulty"] == "hard"
+    assert body["current"]["difficulty"] == "medium"
+    assert body["last"]["level_change"] == "up"
 
     status, body = _create(db, token, level="hard")
     status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": WEAK}, token=token)
     assert status == 200
     assert body["last"]["score"] == 0
-    assert body["current"]["difficulty"] == "easy"
+    assert body["current"]["difficulty"] == "medium"
+    assert body["last"]["level_change"] == "down"
+
+
+def test_next_level_rules():
+    assert rounds._next_tier("easy", 80, None) == "medium"
+    assert rounds._next_tier("hard", 90, 40) == "expert"
+    assert rounds._next_tier("expert", 95, 95) == "expert"
+    assert rounds._next_tier("medium", 68, 70) == "hard"  # two solid answers in a row
+    assert rounds._next_tier("medium", 68, None) == "medium"
+    assert rounds._next_tier("medium", 30, 90) == "easy"
+    assert rounds._next_tier("easy", 10, None) == "easy"
+
+
+def test_every_level_has_questions_for_every_kind():
+    for kind, bank in rounds.BANK.items():
+        banks = bank.values() if kind == "behavioral" else [bank]
+        for levels in banks:
+            for tier in rounds.TIERS:
+                assert levels.get(tier), (kind, tier)
 
 
 def test_every_round_ends_with_score_summary_and_plan(user):
@@ -182,7 +202,7 @@ def test_ai_question_is_used_when_valid(user, monkeypatch):
     db, token, _ = user
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: json.dumps(
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt, **_: json.dumps(
         {"question": "How would you run Kubernetes upgrades for Initech without downtime?"}))
     status, body = _create(db, token)
     assert status == 200
@@ -194,7 +214,7 @@ def test_ai_question_that_repeats_or_ignores_the_topic_falls_back_to_the_bank(us
     db, token, _ = user
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: json.dumps(
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt, **_: json.dumps(
         {"question": "Tell me about yourself and what you like to do on weekends please."}))
     status, body = _create(db, token)
     assert status == 200
@@ -207,7 +227,7 @@ def test_ai_unavailable_uses_the_bank_without_a_model_call(user, monkeypatch):
     db, token, _ = user
     monkeypatch.setenv("AI_PROVIDER", "none")
 
-    def boom(prompt):
+    def boom(prompt, **_):
         raise AssertionError("model must not be called")
 
     monkeypatch.setattr(ai_gateway, "_call_model", boom)
@@ -270,25 +290,87 @@ def test_full_interview_rejects_other_lengths(user):
     assert _create(db, token, duration=45, show_scores="yes")[0] == 400
 
 
-def test_weak_answers_get_follow_up_probes_up_to_the_budget(user):
+INTRO = ("I'm a platform engineer with eight years of experience. At Acme I built a real-time fraud detection "
+         "pipeline on Kafka that cut fraud losses by 30 percent, and before that I led the move of our billing "
+         "service to Kubernetes. I enjoy owning reliability end to end and mentoring newer engineers on the team.")
+RICH = ("At Acme we had an outage with the payment retries during peak traffic. I chose to add idempotency keys "
+        "instead of more retries, and I built a dashboard in Grafana. It reduced duplicate charges by 90 percent "
+        "and I wrote the postmortem so the team could prevent a repeat. The trade-off was a little more latency.")
+
+
+def test_follow_up_asks_about_what_the_candidate_said(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": INTRO}, token=token)
+    assert status == 200, body
+    current = body["current"]
+    assert current["kind"] == "followup"
+    assert "real-time fraud detection pipeline" in current["question"]  # quotes the candidate's own project
+    assert current["focus"] == "real-time fraud detection pipeline"
+    assert current["section"] == "Introduction"  # a follow-up stays in the same part of the interview
+    assert "follow up" in body["last"]["ack"].lower() or "deeper" in body["last"]["ack"].lower()
+    detail = call(db, "GET", f"/api/rounds/{body['id']}", token=token)[1]
+    assert detail["turns"][-1]["source"] == "probe"
+
+
+def test_follow_ups_stay_within_the_paced_budget(user):
     db, token, _ = user
     _, body = _full(db, token, duration=45)
     round_id = body["id"]
-    weak_but_real = "I worked on that for a while with the team and it went fine in the end for us."
-    seen_followups = 0
-    for _ in range(30):
-        status, body = call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": weak_but_real}, token=token)
+    kinds = []
+    for _ in range(40):
+        answer = INTRO if not kinds else RICH
+        status, body = call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": answer}, token=token)
         assert status == 200, body
         if body.get("finished"):
             break
-        if body["current"]["kind"] == "followup":
-            seen_followups += 1
-            previous = [t for t in body["turns"] if t["answer"] is not None][-1]
-            assert body["current"]["section"] == previous["section"]  # the probe stays in the same section
+        kinds.append(body["current"]["kind"])
     assert body.get("finished") is True
-    assert seen_followups == rounds.MAX_FOLLOWUPS[45]
-    assert len(body["turns"]) == 12 + rounds.MAX_FOLLOWUPS[45]
-    assert len({t["question"].lower() for t in body["turns"]}) == len(body["turns"])
+    turns = body["turns"]
+    followups = [t for t in turns if t["kind"] == "followup"]
+    assert 2 <= len(followups) <= rounds.MAX_FOLLOWUPS[45]
+    assert len(turns) == 12 + len(followups)  # every planned question was still asked
+    assert all(not (a == b == "followup") for a, b in zip(kinds, kinds[1:]))  # never two follow-ups in a row
+    assert len({t["question"].lower() for t in turns}) == len(turns)
+    assert body["summary"]["followups"] == len(followups)
+
+
+def test_thin_answers_get_no_follow_up(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer",
+                        {"answer": "I built the Kafka pipeline at Acme with my team and it went well."}, token=token)
+    assert status == 200
+    assert body["current"]["kind"] != "followup"
+
+
+def test_no_follow_up_when_time_is_short(user, monkeypatch):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    real_now = rounds._utcnow()
+    monkeypatch.setattr(rounds, "_utcnow", lambda: real_now + rounds.timedelta(minutes=30))
+    status, body = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": INTRO}, token=token)
+    assert status == 200
+    assert body["current"]["kind"] != "followup"  # 15 minutes left is not enough for 11 more questions plus probes
+
+
+def test_levels_climb_with_strong_answers_and_the_summary_shows_how_far(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45, level="easy")
+    round_id = body["id"]
+    levels = [body["current"]["difficulty"]]
+    for _ in range(40):
+        status, body = call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": STRONG}, token=token)
+        assert status == 200, body
+        if body.get("finished"):
+            break
+        levels.append(body["current"]["difficulty"])
+    assert levels[0] == "easy"
+    assert "medium" in levels and "hard" in levels
+    ranks = [rounds.TIERS.index(level) for level in levels]
+    assert all(b - a <= 1 for a, b in zip(ranks, ranks[1:]))  # one level at a time
+    assert body["summary"]["level_reached"] in ("hard", "expert")
+    assert all("difficulty" in t for t in body["summary"]["turn_scores"])
 
 
 def test_quick_rounds_never_add_follow_ups(user):
@@ -363,3 +445,69 @@ def test_an_unfinished_interview_can_be_resumed(user):
     assert detail["current"] is not None and detail["current"]["idx"] >= 1
     listing = call(db, "GET", "/api/rounds", token=token)[1]
     assert listing["rounds"][0]["duration_minutes"] == 45
+
+
+# ---------- starting from the resume audit, or from an uploaded resume ----------
+
+def _audit(db, token, company="Initech", role="Senior Site Reliability Engineer"):
+    status, body = call(db, "POST", "/api/resume/audit",
+                        {"company": company, "role": role,
+                         "resume_text": RESUME, "jd_text": JD}, token=token)
+    assert status == 200, body
+    return body
+
+
+def test_interview_set_up_fills_itself_from_the_latest_resume_audit(user):
+    db, token, _ = user
+    status, empty = call(db, "GET", "/api/rounds/sources", token=token)
+    assert status == 200 and empty == {"audits": [], "latest": None, "previous": None}
+    audit = _audit(db, token)
+    status, found = call(db, "GET", "/api/rounds/sources", token=token)
+    assert status == 200
+    assert found["latest"]["id"] == audit["id"]
+    assert found["latest"]["jd_text"] == JD and found["latest"]["resume_text"] == RESUME
+    assert found["audits"][0]["has_jd"] is True and found["audits"][0]["resume_words"] > 20
+    status, one = call(db, "GET", f"/api/rounds/sources/{audit['id']}", token=token)
+    assert status == 200 and one["company"] == "Initech"
+
+
+def test_an_interview_can_start_from_an_audit_alone(user):
+    db, token, _ = user
+    audit = _audit(db, token)
+    status, body = call(db, "POST", "/api/rounds", {"audit_id": audit["id"], "duration": 45}, token=token)
+    assert status == 200, body
+    assert body["company"] == "Initech" and body["role"] == "Senior Site Reliability Engineer"
+    assert call(db, "POST", "/api/rounds", {"audit_id": "not-an-id"}, token=token)[0] == 400
+    assert call(db, "POST", "/api/rounds", {"audit_id": "00000000-0000-0000-0000-000000000000"}, token=token)[0] == 404
+
+
+def test_audits_are_private_to_their_owner(user):
+    db, token, _ = user
+    audit = _audit(db, token)
+    other_token = call(db, "POST", "/api/auth/register",
+                       {"email": "rival2@example.com", "name": "Rival", "password": "Rival-pass-123"})[1]["token"]
+    assert call(db, "GET", f"/api/rounds/sources/{audit['id']}", token=other_token)[0] == 404
+    assert call(db, "POST", "/api/rounds", {"audit_id": audit["id"]}, token=other_token)[0] == 404
+
+
+def test_an_uploaded_resume_file_is_read_as_text(user):
+    import base64
+    db, token, _ = user
+    encoded = base64.b64encode(RESUME.encode("utf-8")).decode("ascii")
+    status, body = call(db, "POST", "/api/resume/extract", {"filename": "resume.txt", "file_base64": encoded},
+                        token=token)
+    assert status == 200, body
+    assert "Kubernetes platform services" in body["text"] and body["words"] > 20
+    assert call(db, "POST", "/api/resume/extract", {"filename": "resume.exe", "file_base64": encoded},
+                token=token)[0] == 400
+    assert call(db, "POST", "/api/resume/extract", {"filename": "resume.txt"}, token=token)[0] == 400
+
+
+def test_without_an_audit_the_set_up_starts_from_the_last_interview(user):
+    db, token, _ = user
+    status, created = _create(db, token)
+    assert status == 200
+    status, found = call(db, "GET", "/api/rounds/sources", token=token)
+    assert status == 200 and found["latest"] is None
+    assert found["previous"]["company"] == "Initech"
+    assert found["previous"]["jd_text"] == JD and found["previous"]["resume_text"] == RESUME

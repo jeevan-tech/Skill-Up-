@@ -200,7 +200,7 @@ def _ai_items(mapping):
 def _setup_gemini(monkeypatch, reply):
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
-    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt: reply)
+    monkeypatch.setattr(ai_gateway, "_call_model", lambda prompt, **_: reply)
 
 
 GOOD = {
@@ -255,7 +255,7 @@ def test_empty_or_contact_like_ai_output_is_rejected(monkeypatch):
 def test_no_provider_means_no_model_call(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "none")
 
-    def boom(prompt):
+    def boom(prompt, **_):
         raise AssertionError("model must not be called")
 
     monkeypatch.setattr(ai_gateway, "_call_model", boom)
@@ -266,7 +266,7 @@ def test_gemini_without_key_means_no_model_call(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
 
-    def boom(prompt):
+    def boom(prompt, **_):
         raise AssertionError("model must not be called")
 
     monkeypatch.setattr(ai_gateway, "_call_model", boom)
@@ -277,7 +277,7 @@ def test_network_failure_and_bad_json_fall_back_to_rules(monkeypatch):
     monkeypatch.setenv("AI_PROVIDER", "gemini")
     monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
 
-    def down(prompt):
+    def down(prompt, **_):
         raise urllib.error.URLError("unreachable")
 
     monkeypatch.setattr(ai_gateway, "_call_model", down)
@@ -347,7 +347,7 @@ def test_buzzwords_and_weak_openers_are_rejected():
 def test_prompt_states_the_quality_standard(monkeypatch):
     seen = {}
 
-    def capture(prompt):
+    def capture(prompt, **_):
         seen["prompt"] = prompt
         return None
 

@@ -3,7 +3,7 @@ import json
 import logging
 import re
 
-from . import ai_gateway, auth, growth, interview, profile, resume, rounds, sql_lab, tailor
+from . import ai_gateway, auth, drills, growth, interview, profile, resume, rounds, sql_lab, tailor
 from .db import connect
 from .errors import ApiError
 
@@ -137,6 +137,19 @@ def _authed(conn, user_id, method, path, raw_body):
 
     if method == "POST" and path == "/api/rounds":
         return rounds.create_round(conn, user_id, _json_body(raw_body))
+    if method == "GET" and path == "/api/rounds/sources":
+        return rounds.sources(conn, user_id)
+    match = re.match(r"^/api/rounds/sources/([0-9a-f-]{36})$", path)
+    if method == "GET" and match:
+        return rounds.source(conn, user_id, match.group(1))
+    if method == "POST" and path == "/api/resume/extract":
+        body = _json_body(raw_body)
+        if not isinstance(body.get("file_base64"), str) or not body["file_base64"]:
+            raise ApiError(400, "Choose a resume file to upload.")
+        text = resume.decode_upload(str(body.get("filename", "")), body["file_base64"]).strip()
+        if not text:
+            raise ApiError(400, "No text could be read from that file. If it is a scanned PDF, paste the text instead.")
+        return {"text": text[:60_000], "words": len(text.split()), "filename": str(body.get("filename", ""))[:200]}
     if method == "GET" and path == "/api/rounds":
         return rounds.list_rounds(conn, user_id)
     match = re.match(r"^/api/rounds/([0-9a-f-]{36})(?:/(answer|feedback|finish))?$", path)
@@ -150,6 +163,11 @@ def _authed(conn, user_id, method, path, raw_body):
             return rounds.save_feedback(conn, user_id, round_id, _json_body(raw_body))
         if method == "POST" and action == "finish":
             return rounds.finish_round(conn, user_id, round_id)
+
+    if method == "GET" and path == "/api/drills":
+        return drills.plan(conn, user_id)
+    if method == "POST" and path == "/api/drills/next":
+        return drills.next_drill(conn, user_id, _json_body(raw_body), profile.load_profile(conn, user_id)["track_label"])
 
     if method == "POST" and path == "/api/interview/next":
         return _next_question(conn, user_id, _json_body(raw_body))
