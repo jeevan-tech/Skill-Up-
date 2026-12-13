@@ -12,9 +12,25 @@ from apexhire.db import init_db  # noqa: E402
 PASSWORD = "Sup3r-secret-pass"
 
 
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "").strip()
+
+
+def _reset_postgres(url):
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as conn:
+        conn.execute("DROP SCHEMA IF EXISTS public CASCADE")
+        conn.execute("CREATE SCHEMA public")
+
+
 @pytest.fixture()
 def db(tmp_path):
-    path = str(tmp_path / "test.db")
+    """SQLite by default; set TEST_DATABASE_URL to a postgresql:// URL to run on PostgreSQL."""
+    if TEST_DATABASE_URL:
+        _reset_postgres(TEST_DATABASE_URL)
+        path = TEST_DATABASE_URL
+    else:
+        path = str(tmp_path / "test.db")
     init_db(path)
     auth._failed_logins.clear()
     return path

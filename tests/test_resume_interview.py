@@ -242,5 +242,5 @@ def test_answers_are_stored_for_the_ledger(user):
     assert ledger["items"][0]["question_text"] == q["text"]
     with connect(db) as conn:
         unanswered_in_ledger = conn.execute(
-            "SELECT COUNT(*) FROM qa_items WHERE answered_at IS NOT NULL AND score IS NULL").fetchone()[0]
+            "SELECT COUNT(*) AS n FROM qa_items WHERE answered_at IS NOT NULL AND score IS NULL").fetchone()["n"]
     assert unanswered_in_ledger == 0
