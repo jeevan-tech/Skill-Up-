@@ -1,0 +1,45 @@
+{
+ "width": 864,
+ "height": 768,
+ "image": "/avatar/sam.jpg",
+ "head": {
+  "cx": 421.2,
+  "cy": 238.4,
+  "rx": 126.6,
+  "ry": 175.2
+ },
+ "pivot": {
+  "x": 418.1,
+  "y": 464.3
+ },
+ "mouth": {
+  "image": "/avatar/sam-mouth.png",
+  "x": 339,
+  "y": 256,
+  "w": 156,
+  "h": 134,
+  "frames": [
+   "rest",
+   "small",
+   "mid",
+   "open",
+   "round",
+   "wide",
+   "smile"
+  ]
+ },
+ "eyes": {
+  "image": "/avatar/sam-eyes.png",
+  "x": 321,
+  "y": 164,
+  "w": 195,
+  "h": 81,
+  "frames": [
+   "open",
+   "half",
+   "closed",
+   "down"
+  ]
+ },
+ "credit": "Generated locally with Realistic Vision V6.0 (CreativeML OpenRAIL-M) and the sd-vae-ft-mse VAE. Not a real person."
+}
