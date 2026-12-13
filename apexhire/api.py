@@ -139,7 +139,7 @@ def _authed(conn, user_id, method, path, raw_body):
         return rounds.create_round(conn, user_id, _json_body(raw_body))
     if method == "GET" and path == "/api/rounds":
         return rounds.list_rounds(conn, user_id)
-    match = re.match(r"^/api/rounds/([0-9a-f-]{36})(?:/(answer|feedback))?$", path)
+    match = re.match(r"^/api/rounds/([0-9a-f-]{36})(?:/(answer|feedback|finish))?$", path)
     if match:
         round_id, action = match.group(1), match.group(2)
         if method == "GET" and action is None:
@@ -148,6 +148,8 @@ def _authed(conn, user_id, method, path, raw_body):
             return rounds.answer_round(conn, user_id, round_id, _json_body(raw_body))
         if method == "POST" and action == "feedback":
             return rounds.save_feedback(conn, user_id, round_id, _json_body(raw_body))
+        if method == "POST" and action == "finish":
+            return rounds.finish_round(conn, user_id, round_id)
 
     if method == "POST" and path == "/api/interview/next":
         return _next_question(conn, user_id, _json_body(raw_body))

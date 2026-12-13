@@ -225,3 +225,141 @@ def test_bank_variants_do_not_repeat_for_the_same_user(user):
         asked.add(text.lower())
         texts.add(text)
     assert len(texts) == 12
+
+
+# ---------- full interviews (45 or 60 minutes) ----------
+
+def _full(db, token, duration=45, **overrides):
+    return _create(db, token, duration=duration, **overrides)
+
+
+def test_full_interview_plans_sections_for_45_and_60_minutes():
+    plan45 = rounds.plan_full(RESUME, JD, "easy", None, 45)
+    plan60 = rounds.plan_full(RESUME, JD, "easy", None, 60)
+    assert len(plan45) == rounds.FULL_QUESTIONS[45] == 12
+    assert len(plan60) == rounds.FULL_QUESTIONS[60] == 16
+    assert [p["idx"] for p in plan60] == list(range(16))
+    sections = rounds._sections(plan45)
+    assert sections[0] == "Introduction" and sections[-1] == "Closing"
+    assert {"Your experience", "Technical depth", "System design", "Problem solving", "Gaps", "Behavioural"} <= set(sections)
+    kinds = [p["kind"] for p in plan60]
+    assert kinds.count("resume") == 3 and kinds.count("technical") == 4 and kinds.count("design") == 2
+    assert {p["topic"] for p in plan60 if p["kind"] == "behavioral"} == {"incident", "team"}
+    assert any(p["axis"] == "code" for p in plan45)  # a coding question is part of every full interview
+
+
+def test_full_interview_payload_has_timer_sections_and_hides_scores_by_default(user):
+    db, token, _ = user
+    status, body = _full(db, token, duration=60)
+    assert status == 200, body
+    assert body["mode"] == "full" and body["duration_minutes"] == 60
+    assert body["show_scores"] is False
+    start = rounds._parse_time(body["created_at"])
+    assert rounds._parse_time(body["ends_at"]) - start == rounds.timedelta(minutes=60)
+    assert body["current"]["section"] == "Introduction" and body["current"]["section_index"] == 0
+    assert body["current"]["total"] == 16
+    assert body["sections"][0] == "Introduction"
+    status, quick = _create(db, token)
+    assert quick["mode"] == "quick" and quick["ends_at"] is None and quick["show_scores"] is True
+
+
+def test_full_interview_rejects_other_lengths(user):
+    db, token, _ = user
+    for bad in (30, 90, True, "45", -45):
+        assert _full(db, token, duration=bad)[0] == 400
+    assert _create(db, token, duration=45, show_scores="yes")[0] == 400
+
+
+def test_weak_answers_get_follow_up_probes_up_to_the_budget(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    round_id = body["id"]
+    weak_but_real = "I worked on that for a while with the team and it went fine in the end for us."
+    seen_followups = 0
+    for _ in range(30):
+        status, body = call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": weak_but_real}, token=token)
+        assert status == 200, body
+        if body.get("finished"):
+            break
+        if body["current"]["kind"] == "followup":
+            seen_followups += 1
+            previous = [t for t in body["turns"] if t["answer"] is not None][-1]
+            assert body["current"]["section"] == previous["section"]  # the probe stays in the same section
+    assert body.get("finished") is True
+    assert seen_followups == rounds.MAX_FOLLOWUPS[45]
+    assert len(body["turns"]) == 12 + rounds.MAX_FOLLOWUPS[45]
+    assert len({t["question"].lower() for t in body["turns"]}) == len(body["turns"])
+
+
+def test_quick_rounds_never_add_follow_ups(user):
+    db, token, _ = user
+    _, body = _create(db, token)
+    finished = _answer_all(db, token, body["id"], "I worked on that for a while with the team and it went fine.")
+    assert len(finished["turns"]) == 6
+    assert all(t["kind"] != "followup" for t in finished["turns"])
+
+
+def test_full_interview_ends_when_time_is_up(user, monkeypatch):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    late = rounds._parse_time(body["created_at"]) + rounds.timedelta(minutes=46)
+    monkeypatch.setattr(rounds, "_utcnow", lambda: late)
+    status, done = call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=token)
+    assert status == 200
+    assert done["finished"] is True and done["time_up"] is True
+    assert done["summary"]["answered"] == 1
+    assert done["summary"]["elapsed_minutes"] == 46.0
+
+
+def test_candidate_can_end_a_full_interview_early(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=60)
+    round_id = body["id"]
+    assert call(db, "POST", f"/api/rounds/{round_id}/finish", {}, token=token)[0] == 409  # nothing answered yet
+    for _ in range(3):
+        call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": STRONG, "seconds": 150}, token=token)
+    status, done = call(db, "POST", f"/api/rounds/{round_id}/finish", {}, token=token)
+    assert status == 200 and done["finished"] is True
+    summary = done["summary"]
+    assert summary["answered"] == 3 and summary["duration_minutes"] == 60
+    assert 0 <= summary["rating"] <= 5
+    assert summary["recommendation"] in {"Strong hire", "Hire", "Borderline", "Not yet"}
+    assert set(summary["quality"]) == {"concepts", "structure", "depth", "communication"}
+    assert all(0 <= v <= 100 for v in summary["quality"].values())
+    assert "Introduction" in summary["section_scores"]
+    assert [t["seconds"] for t in summary["turn_scores"] if t["score"] is not None] == [150, 150, 150]
+    assert call(db, "POST", f"/api/rounds/{round_id}/finish", {}, token=token)[0] == 409
+    assert call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": STRONG}, token=token)[0] == 409
+
+
+def test_improvement_areas_point_at_the_weakest_answers(user):
+    db, token, _ = user
+    _, body = _full(db, token, duration=45)
+    round_id = body["id"]
+    call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": STRONG}, token=token)
+    call(db, "POST", f"/api/rounds/{round_id}/answer", {"answer": WEAK}, token=token)
+    _, done = call(db, "POST", f"/api/rounds/{round_id}/finish", {}, token=token)
+    areas = done["summary"]["improvement_areas"]
+    assert areas, done["summary"]
+    assert areas[0]["score"] == min(done["summary"]["axis_scores"].values())
+    assert areas[0]["tip"] and areas[0]["label"]
+    assert 1 in areas[0]["questions"]  # the weak second answer is listed for review
+
+
+def test_answer_time_is_validated(user):
+    db, token, _ = user
+    _, body = _full(db, token)
+    for bad in (-1, True, "90", 3 * 60 * 60):
+        assert call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG, "seconds": bad},
+                    token=token)[0] == 400
+
+
+def test_an_unfinished_interview_can_be_resumed(user):
+    db, token, _ = user
+    _, body = _full(db, token)
+    call(db, "POST", f"/api/rounds/{body['id']}/answer", {"answer": STRONG}, token=token)
+    status, detail = call(db, "GET", f"/api/rounds/{body['id']}", token=token)
+    assert status == 200
+    assert detail["current"] is not None and detail["current"]["idx"] >= 1
+    listing = call(db, "GET", "/api/rounds", token=token)[1]
+    assert listing["rounds"][0]["duration_minutes"] == 45
