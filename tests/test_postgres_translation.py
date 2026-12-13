@@ -54,3 +54,38 @@ def test_default_path_prefers_database_url(monkeypatch):
     monkeypatch.delenv("DATABASE_URL")
     monkeypatch.setenv("APEXHIRE_DB", "/tmp/custom.db")
     assert db.default_db_path() == "/tmp/custom.db"
+
+
+class _FakeRaw:
+    def __init__(self):
+        self.calls = []
+
+    def commit(self):
+        self.calls.append("commit")
+
+    def rollback(self):
+        self.calls.append("rollback")
+
+    def close(self):
+        self.calls.append("close")
+
+
+def test_pg_connection_with_block_commits_and_stays_open():
+    raw = _FakeRaw()
+    conn = db._PgConnection(raw)
+    with conn as inner:
+        assert inner is conn
+    assert raw.calls == ["commit"]
+
+
+def test_pg_connection_with_block_rolls_back_on_error():
+    raw = _FakeRaw()
+    conn = db._PgConnection(raw)
+    try:
+        with conn:
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("exception was swallowed")
+    assert raw.calls == ["rollback"]

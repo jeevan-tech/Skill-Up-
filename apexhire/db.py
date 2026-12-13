@@ -185,6 +185,18 @@ class _PgConnection:
     def close(self):
         self._raw.close()
 
+    # `with conn:` works like sqlite3: commit on success, roll back on error,
+    # and leave the connection open (connect() closes it).
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        return False
+
 
 def _require_driver() -> None:
     if psycopg is None:
