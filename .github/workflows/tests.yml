@@ -47,3 +47,34 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ matrix.database == 'postgres' && 'postgresql://skillup:skillup@localhost:5432/skillup_test' || '' }}
         run: python -m pytest -q --ignore=tests/e2e
+
+  # Cloud Build deploys to Cloud Run on pushes to the `deploy` branch, so
+  # moving that branch here means only commits that passed both test runs
+  # reach production.
+  release:
+    name: Release to deploy branch
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Move the deploy branch to this commit
+        run: |
+          set -eu
+          if git ls-remote --exit-code --heads origin deploy >/dev/null; then
+            git fetch origin deploy
+            # A newer commit may already have been released; never move backwards.
+            if git merge-base --is-ancestor "$GITHUB_SHA" origin/deploy; then
+              echo "deploy already includes $GITHUB_SHA; nothing to do."
+              exit 0
+            fi
+          fi
+          git push origin "$GITHUB_SHA:refs/heads/deploy"
